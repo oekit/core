@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -232,4 +233,56 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.w.Write(p)
+}
+
+// TestTimeout_LateWrappedPanic_Reported 回归（2026-11-28 治理审计）：
+// 下游不直接 panic，而是返回 **%w 包装**的 *PanicError（内层中间件已 recover
+// 再 wrap 的形态）——精确断言 `r.err.(*PanicError)` 匹配失败 ⇒ 迟到 panic
+// 零上报，与 core#194 在 Recovery 路径修的是同一缺陷类，本用例钉 Timeout 路径。
+func TestTimeout_LateWrappedPanic_Reported(t *testing.T) {
+	var mu sync.Mutex
+	var got []*chain.PanicError
+
+	sentinel := &chain.PanicError{Value: "wrapped-late-boom", Stack: "fake-stack"}
+	h := chain.Finalize(
+		func(context.Context, any) (any, error) {
+			time.Sleep(80 * time.Millisecond)
+			// 内层已 recover 成 PanicError，再经 %w 包装上抛
+			return nil, fmt.Errorf("inner middleware: %w", sentinel)
+		},
+		chain.Timeout(20*time.Millisecond, chain.WithLatePanicReporter(func(_ context.Context, pv *chain.PanicError) {
+			mu.Lock()
+			got = append(got, pv)
+			mu.Unlock()
+		})),
+	)
+
+	_, err := h(context.Background(), "req")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("超时路径应返回 DeadlineExceeded，实得 %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("%w 包装的迟到 PanicError 未被上报（精确断言静默失效——errors.As 修法被回归）")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("应恰好上报 1 次，实得 %d 次", len(got))
+	}
+	// errors.As 透传：上报的应是原 sentinel（身份不丢）
+	if got[0] != sentinel {
+		t.Fatalf("上报的应是原 *PanicError 指针（errors.As 透传），实得 %p（值 %v）", got[0], got[0].Value)
+	}
 }

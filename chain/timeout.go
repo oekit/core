@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -121,7 +122,20 @@ func Timeout(d time.Duration, opts ...TimeoutOption) Middleware {
 					done <- res // 缓冲 1 且只写一次 ⇒ 永不阻塞
 				}
 				mu.Unlock()
-				if abandoned && pv != nil {
+				if !abandoned {
+					return
+				}
+				if pv == nil {
+					// 普通完成路径携带的 *PanicError（内层中间件已 recover
+					// 再 %w 包装上抛的形态）——迟到同样必须上报，否则包装
+					// 形态的迟到 panic 零观测（2026-11-28 治理审计：与
+					// core#194 在 Recovery 路径修的是同一缺陷类）。
+					var pe *PanicError
+					if errors.As(res.err, &pe) {
+						pv = pe
+					}
+				}
+				if pv != nil {
 					cfg.reportLate(ctx, pv)
 				}
 			}
@@ -158,7 +172,11 @@ func Timeout(d time.Duration, opts ...TimeoutOption) Middleware {
 				case r := <-done:
 					// 下游恰好在此刻完成。panic 照样没人接收 ⇒ 上报；
 					// 普通结果按既有语义丢弃（超时胜出）。
-					if pv, ok := r.err.(*PanicError); ok {
+					// errors.As 而非精确断言：被任何中间件 %w 包装后
+					// 精确断言静默失效，迟到 panic 零上报（与 Recovery
+					// 的 core#194 同款修法——本文件是同一缺陷类的漏网点）。
+					var pv *PanicError
+					if errors.As(r.err, &pv) {
 						late = pv
 					}
 				default:
