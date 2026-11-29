@@ -1,13 +1,16 @@
-// Package logkey 提供本仓单源的结构化日志键常量。
+// Package logkey 提供本仓的结构化日志键名统一出口。
 //
-// 为什么不直接用 logx.ErrKey：core 是 logx 的下游底座（logx/go.mod 依赖
-// github.com/oekit/core），core 引 logx 即成环。按矩阵对底座模块的豁免
-// 口径（AGENTS.md 日志小节），本仓以单源常量对齐 logx.ErrKey 的值：
-// 各包写错误字段一律引 logkey.Err，禁止手写 "err"/"error" 字面量——
-// 手写字面量正是字段名分裂的来源（core#149：network 曾落 "error"，
-// 与矩阵统一的 "err" 检索口径分裂，按 err 检索回退告警查不到）。
+// Err 委托 logx.ErrKey 单源（core#269，2026-11-30 深挖审计）：此前的镜像
+// 常量建立在「core 引 logx 即成环」的理由上——**该理由已失实**（实测
+// logx/go.mod 零 oekit 依赖，core→logx 不成环），镜像退役为别名。保留本
+// 包与 logkey.Err 名字：仓内 4 个消费点（config/tags.go、config/watcher.go、
+// network/ip.go、lifecycle/manager.go）的引用面不变，「错误字段一律引
+// logkey.Err、禁止手写字面量」的仓规不变（core#149：字段名分裂是检索
+// 口径事故的来源），只是值的唯一事实源改为 logx。
 package logkey
 
-// Err 是结构化日志中错误字段的键名，与 logx.ErrKey 同值（"err"）。
+import "github.com/oekit/logx"
+
+// Err 是结构化日志中错误字段的键名（"err"），单源 logx.ErrKey。
 // 两矩阵的错误日志落同一 Loki/ES，字段名必须全矩阵一致。
-const Err = "err"
+const Err = logx.ErrKey
