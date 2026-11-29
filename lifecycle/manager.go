@@ -56,6 +56,7 @@ type Manager struct {
 	shutdownErrs []error
 	shutdownDone atomic.Bool
 	logger       logSink
+	jobSeq       int64 // 任务注册序（mu 保护）：同阶段内的执行位次来源
 
 	// 引用计数和请求阻断
 	refCount  atomic.Int64
@@ -70,6 +71,8 @@ type job struct {
 	name    string
 	closer  func(ctx context.Context) error
 	timeout time.Duration
+	phase   Phase // 所属阶段（数值序 = 跨阶段执行序）
+	seq     int64 // 注册序（同阶段内的执行位次；逆序阶段取大者）
 }
 
 // New 创建一个关闭管理器。defaultTimeout 是默认的单个资源关闭超时；
@@ -139,19 +142,51 @@ func (m *Manager) IsAccepting() bool {
 // 未关却对外报「shutdown completed」）。0/负数 = 显式无超时，与
 // SetDrainTimeout 的「负数不限时」口径对齐。
 //
+// 任务落 PhaseDefault 阶段（与其它 PhaseDefault 任务一起按注册顺序执行，
+// 先于一切显式阶段任务）；需要把任务放进明确关停窗口（钩子窗/资源关闭窗/
+// 后台排空窗/收尾窗）时用 AddInPhase。
+//
 // 关停期间注册（core#116）：Shutdown 已开始后经 Add 登记的任务**不会被
 // 静默漏调**——Shutdown 按收敛循环执行（每轮锁内取增量、锁外执行，直到
 // 取空），执行期间 Add 的任务会被本次关停补齐执行、顺序保持注册序；仅
-// 「最后一批任务执行完毕后的收尾瞬间」并发注册的极端时序仍可能漏掉（与
-// bootstrap closeAll 同一取舍）——关停开始后不应再注册资源，延迟拿到
-// 反注册句柄（nacos 延迟注册）的场景应在已注册 closer 的执行期内完成登记。
+// 「最后一批任务执行完毕后的收尾瞬间」并发注册的极端时序仍可能漏掉——
+// 关停开始后不应再注册资源，延迟拿到反注册句柄（nacos 延迟注册）的场景
+// 应在已注册 closer 的执行期内完成登记。
 func (m *Manager) Add(name string, closer func(ctx context.Context) error, timeout time.Duration) {
+	m.addJob(PhaseDefault, name, closer, timeout)
+}
+
+// AddInPhase 把任务注册进指定关停阶段（Phase）：跨阶段按 Phase 数值序
+// 分窗执行，同阶段内按注册顺序消费——例外是 PhaseClose 按注册**逆序**
+// 消费（后注册的资源先释放，资源释放惯例，见 Phase 文档）。
+// timeout 语义与 Add 逐字一致（0 用 Manager 默认预算；默认预算也为 0 或
+// timeout 为负时不设预算，core#86）。
+//
+// 与 Add 的关系：Add 恒落 PhaseDefault（普通任务窗，先于一切显式阶段），
+// 行为逐字不变；本方法是阶段编排的显式入口——bootstrap.App 的第二份资源
+// 表即经本方法并入 Manager（治理审计 2026-11-28 §三-D4：关停顺序语义
+// 从「文档约定」改为「结构保证」）。
+//
+// 关停期间注册（core#116 口径的阶段化推广）：Shutdown 已开始后登记的
+// 任务不会被静默漏调——所属阶段尚未轮到时按位次在窗内补齐执行（如
+// PhaseClose 执行期内注册的资源 closer 仍在本窗内按逆序补跑）；所属阶段
+// 已过时按「尽早补跑」执行（排在当前正在执行的任务之后，不再保留原窗位），
+// 结果（成功/失败）与正常任务同口径进日志与 Errors()。仅「最后一个任务
+// 执行完毕后的收尾瞬间」并发注册的极端时序仍可能漏掉（与 Add 同一取舍）。
+func (m *Manager) AddInPhase(phase Phase, name string, closer func(ctx context.Context) error, timeout time.Duration) {
+	m.addJob(phase, name, closer, timeout)
+}
+
+// addJob 是 Add / AddInPhase 的单源入口：预算归一（0 用默认）+ 注册序
+// 分配，mu 保护 jobSeq 与 jobs 的追加。
+func (m *Manager) addJob(phase Phase, name string, closer func(ctx context.Context) error, timeout time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if timeout == 0 {
 		timeout = m.timeout
 	}
-	m.jobs = append(m.jobs, job{name: name, closer: closer, timeout: timeout})
+	m.jobSeq++
+	m.jobs = append(m.jobs, job{name: name, closer: closer, timeout: timeout, phase: phase, seq: m.jobSeq})
 }
 
 // AddCloser 注册一个 io.Closer 资源。
@@ -338,13 +373,16 @@ func (m *Manager) drainWithSignal(abort <-chan os.Signal) {
 }
 
 // Shutdown 执行所有注册的清理任务。
-// 按注册顺序依次执行；每个任务拥有独立的超时预算（从 Background 派生），
-// 前序任务的耗时不会挤占后续任务的超时。ctx 仅作为取消信号传播到正在
-// 执行的任务（外部取消/超时会中止当前任务），不作为任务间共享的总预算；
-// 需要全局兜底时请为每个任务设置合理超时（Add 的 timeout 参数）。
+// 执行序：teardowns（注册顺序）→ jobs 按 (阶段, 注册序) 择优——跨阶段按
+// Phase 数值序分窗（见 Phase），同阶段内按注册顺序（PhaseClose 按注册
+// 逆序）；仅经 Add 注册（全部落 PhaseDefault）时即注册顺序，与阶段化之前
+// 逐字一致。每个任务拥有独立的超时预算（从 Background 派生），前序任务
+// 的耗时不会挤占后续任务的超时。ctx 仅作为取消信号传播到正在执行的任务
+// （外部取消/超时会中止当前任务），不作为任务间共享的总预算；需要全局
+// 兜底时请为每个任务设置合理超时（Add 的 timeout 参数）。
 // 任务 panic 被隔离为错误记录，不会中断剩余清理。
-// 关停执行期间经 Add / AddTeardown 新注册的任务同样会被补齐执行（收敛
-// 循环，core#116），不静默漏调——见 Add 的 godoc。
+// 关停执行期间经 Add / AddInPhase / AddTeardown 新注册的任务同样会被补齐
+// 执行（收敛循环，core#116），不静默漏调——见 Add / AddInPhase 的 godoc。
 // 多次调用是安全的，只有第一次调用会执行清理。
 //
 // 注意 ctx 的语义边界（core#142）：ctx 取消**不会**让剩余任务被跳过——
@@ -360,18 +398,21 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	})
 }
 
-// runShutdown 是 Shutdown 的实体（once 内执行）：收敛循环取任务、锁外执行
-// （core#116），任务间检查 aborted 旗标——Listen 路径的第二枪把 aborted
-// 关闭后（core#142），尚未开始的任务不再启动、逐个记为 skipped；nil
-// aborted（公开 Shutdown 路径）永不中止。
+// runShutdown 是 Shutdown 的实体（once 内执行）：teardown 收敛循环取任务、
+// 锁外执行（core#116）；jobs 按 (阶段, 注册序) 择优摘除、锁外执行
+// （core#265，见 nextJob），任务间检查 aborted 旗标——Listen 路径的第二枪
+// 把 aborted 关闭后（core#142），尚未开始的任务不再启动、逐个记为
+// skipped；nil aborted（公开 Shutdown 路径）永不中止。
 func (m *Manager) runShutdown(ctx context.Context, aborted <-chan struct{}) {
 	// 1. 停止接受新请求（与 Acquire 互斥，确保不会有请求被漏算）
 	m.stopAccepting()
 	m.logger.Info("stopped accepting new requests")
 
-	// 两条收敛循环的游标提前到函数级：abortShutdown 需要把「未消费的剩余
-	// 任务」按同一游标口径记为 skipped（core#142）。
-	teardownDone, jobsDone := 0, 0
+	// teardown 游标提前到函数级：abortShutdown 需要把「未消费的剩余
+	// teardown」按同一游标口径记为 skipped（core#142）。jobs 侧无游标：
+	// 消费制是「择优摘除」（见 nextJob），剩余任务 = 仍留在 m.jobs 里的
+	// 全部，abortShutdown 直接清点它们。
+	teardownDone := 0
 
 	// 2. 执行 teardowns —— 收敛循环（core#116）：每轮锁内取「尚未执行的
 	// 尾部增量」、锁外执行，直到一轮取空。此前是入口处一次性快照，
@@ -386,7 +427,7 @@ func (m *Manager) runShutdown(ctx context.Context, aborted <-chan struct{}) {
 				// 游标回退：本批未执行的（idx 起）交由 abortShutdown 统一
 				// 记账为 skipped，不静默消失（core#142）。
 				teardownDone -= len(batch) - idx
-				m.abortShutdown(&teardownDone, &jobsDone)
+				m.abortShutdown(&teardownDone)
 				return
 			}
 			if err := runFunc("teardown", fn); err != nil {
@@ -398,28 +439,29 @@ func (m *Manager) runShutdown(ctx context.Context, aborted <-chan struct{}) {
 		}
 	}
 
-	// 3. 执行 closer jobs —— 同款收敛循环：closer 执行期间经 Add 登记
-	// 的任务（nacos 延迟注册的反注册句柄）在下一轮被补齐执行，失败
-	// 与快照内任务同口径进 shutdownErrs。
+	// 3. 执行 closer jobs —— 按 (阶段, 注册序) 择优摘除执行（core#265）：
+	// 跨阶段按 Phase 数值序分窗，同阶段内按注册序（PhaseClose 逆序）。
+	// closer 执行期间经 Add / AddInPhase 登记的任务（nacos 延迟注册的
+	// 反注册句柄）在后续择优中被补齐执行、不静默漏调（core#116 口径的
+	// 阶段化推广，见 AddInPhase godoc），失败与普通任务同口径进
+	// shutdownErrs。abort 探测在摘除**之前**：被摘除的任务必定真的执行，
+	// 「已摘除却因 abort 未跑」的任务不会从记账面消失。
 	for {
-		batch := pendingBatch(&m.mu, &m.jobs, &jobsDone)
-		if len(batch) == 0 {
+		if abortRequested(aborted) {
+			m.abortShutdown(&teardownDone)
+			return
+		}
+		j, ok := m.nextJob()
+		if !ok {
 			break
 		}
-		for idx, j := range batch {
-			if abortRequested(aborted) {
-				jobsDone -= len(batch) - idx
-				m.abortShutdown(&teardownDone, &jobsDone)
-				return
-			}
-			if err := m.runCloser(j, ctx); err != nil {
-				m.mu.Lock()
-				m.shutdownErrs = append(m.shutdownErrs, pkgerrors.Wrapf(err, "%s", j.name))
-				m.mu.Unlock()
-				m.logger.Error("resource close failed", "resource", j.name, logkey.Err, err)
-			} else {
-				m.logger.Info("resource closed", "resource", j.name)
-			}
+		if err := m.runCloser(j, ctx); err != nil {
+			m.mu.Lock()
+			m.shutdownErrs = append(m.shutdownErrs, pkgerrors.Wrapf(err, "%s", j.name))
+			m.mu.Unlock()
+			m.logger.Error("resource close failed", "resource", j.name, logkey.Err, err)
+		} else {
+			m.logger.Info("resource closed", "resource", j.name)
 		}
 	}
 
@@ -443,11 +485,13 @@ func abortRequested(aborted <-chan struct{}) bool {
 
 // abortShutdown 把被第二枪跳过的剩余任务逐个记账（core#142）：跳过不是
 // 静默的——每条进 Errors()（"skipped, shutdown aborted by signal"）并打
-// Warn，运维从关停报告能看出哪些资源没关成、需要 SIGKILL 后补。收尾
-// shutdownDone 置位（本次关停已收敛：不会再有任务执行，后续 Shutdown
-// 调用 no-op），终态日志 "shutdown aborted by signal" 与正常
-// "shutdown completed" 可区分。
-func (m *Manager) abortShutdown(teardownDone, jobsDone *int) {
+// Warn，运维从关停报告能看出哪些资源没关成、需要 SIGKILL 后补。teardown
+// 侧沿用前缀游标（消费序 = 切片序）；jobs 侧的消费制是「择优摘除」
+// （见 nextJob），剩余任务 = 仍留在 m.jobs 里的全部（含全部阶段），清点
+// 后整体置空——本次关停已收敛，不会再有任务执行。收尾 shutdownDone 置位
+// （后续 Shutdown 调用 no-op），终态日志 "shutdown aborted by signal" 与
+// 正常 "shutdown completed" 可区分。
+func (m *Manager) abortShutdown(teardownDone *int) {
 	for {
 		batch := pendingBatch(&m.mu, &m.teardowns, teardownDone)
 		if len(batch) == 0 {
@@ -461,21 +505,57 @@ func (m *Manager) abortShutdown(teardownDone, jobsDone *int) {
 			m.logger.Warn("teardown skipped by shutdown abort")
 		}
 	}
-	for {
-		batch := pendingBatch(&m.mu, &m.jobs, jobsDone)
-		if len(batch) == 0 {
-			break
-		}
-		for _, j := range batch {
-			err := pkgerrors.Newf("%s: skipped, shutdown aborted by signal", j.name)
-			m.mu.Lock()
-			m.shutdownErrs = append(m.shutdownErrs, err)
-			m.mu.Unlock()
-			m.logger.Warn("resource close skipped by shutdown abort", "resource", j.name)
-		}
+	m.mu.Lock()
+	remaining := m.jobs
+	m.jobs = nil
+	m.mu.Unlock()
+	for _, j := range remaining {
+		err := pkgerrors.Newf("%s: skipped, shutdown aborted by signal", j.name)
+		m.mu.Lock()
+		m.shutdownErrs = append(m.shutdownErrs, err)
+		m.mu.Unlock()
+		m.logger.Warn("resource close skipped by shutdown abort", "resource", j.name)
 	}
 	m.shutdownDone.Store(true)
 	m.logger.Warn("shutdown aborted by signal")
+}
+
+// nextJob 锁内选出并摘除下一个待执行任务：跨阶段取 Phase 数值序最小者，
+// 同阶段内按注册序取位次最小者——PhaseClose 例外，取位次**最大**者
+// （注册逆序消费：后注册的资源先释放，见 Phase.Close 文档）。
+//
+// 摘除制（而非前缀游标）是阶段化的结构性需要：消费序不再与切片序一致
+// （晚注册任务可能按阶段序插到既有任务之前执行），前缀游标无法表达。
+// 每轮只摘一个、执行在锁外——closer 执行期间经 Add/AddInPhase 新登记的
+// 任务在下一轮择优中被看见（收敛语义，core#116），n 小时择优扫描开销
+// 可忽略（关停任务是十量级，不是热路径）。
+func (m *Manager) nextJob() (job, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := len(m.jobs)
+	if n == 0 {
+		return job{}, false
+	}
+	best := 0
+	for i := 1; i < n; i++ {
+		b, c := m.jobs[best], m.jobs[i]
+		if c.phase != b.phase {
+			if c.phase < b.phase {
+				best = i
+			}
+			continue
+		}
+		if b.phase.reverse() {
+			if c.seq > b.seq {
+				best = i
+			}
+		} else if c.seq < b.seq {
+			best = i
+		}
+	}
+	j := m.jobs[best]
+	m.jobs = append(m.jobs[:best], m.jobs[best+1:]...)
+	return j, true
 }
 
 // pendingBatch 取「*src 中尚未消费的尾部增量」快照并推进 done 游标，锁内
