@@ -328,6 +328,18 @@ func lookupPolicy[T any](m map[string]T, full, prefix string) (T, bool) {
 	return lookup(m, full, prefix)
 }
 
+// LookupPathKey 按「METHOD:path → path → path 段前缀（每档先试 method
+// 限定键再试裸 path 键）→ 空键」的降级链在 m 里查配置，返回命中的配置键。
+//
+// 泛型出口（core#269，hertz#233 建议项 1 兑现）：hertz/governance 此前
+// 同构本地化了一份 lookupTimeoutKey + pathSegmentPrefixes（物化切片
+// 每请求分配）——本函数把 core#141 的零分配 LastIndexByte 游走实现
+// 开放给框架适配层，hertz 删除本地副本整体替换。lookupPolicyKey 的
+// 内部实现即本函数。
+func LookupPathKey[T any](m map[string]T, method, path string) (T, string, bool) {
+	return lookupPolicyKey(m, method, path)
+}
+
 func lookupPolicyKey[T any](m map[string]T, method, path string) (T, string, bool) {
 	var zero T
 	if m == nil {

@@ -1,3 +1,5 @@
+github.com/oekit/logx v0.14.0 h1:zh89R4SPLFLQOeyyiI2hduQv8QT6DKNYchynzOfDxuQ=
+github.com/oekit/logx v0.14.0/go.mod h1:aIxiaegg9jzyvXhGXNcjq7ljAdVC2ERUCHqGN+thui0=
 github.com/oekit/pkg v0.65.0 h1:MP6N29c9tRJudn1HuOzKg0oNWIkMmqr3PLw4IhuJERk=
 github.com/oekit/pkg v0.65.0/go.mod h1:Cr6sJpBX2a0gAIgLa32+NY69h/UZtuN6L1ZdXtP9upo=
 gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+SDo693bJlVdllGtEeKM=
