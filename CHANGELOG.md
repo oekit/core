@@ -1,4 +1,6 @@
+## [Unreleased]
 
+- refactor(config): 标量解析 setFromString 与 durationType 判定自 pkg/config 下沉为包内私有实现（治理审计「配置双轨」项第一步）——core/config 不再 import github.com/oekit/pkg/config，公开 API 零变化。
 
 ## [v0.20.0] — 2026-11-29
 
