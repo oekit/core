@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/oekit/core/internal/logkey"
-	pkgconfig "github.com/oekit/pkg/config"
 	pkgerrors "github.com/oekit/pkg/errors"
 )
 
@@ -588,13 +587,12 @@ type envSeenEntry struct {
 // setScalarFromString 把字符串 s 按字段类型解析后写入 fv。
 // source 用于错误信息（如 `default "abc"` 或 `env PORT="abc"`）。
 //
-// 标量解析**单源走 pkg/config.SetFromString**（core#129）：与 pkg/config
-// 引擎共享同一份「字符串按 reflect.Kind 解析落位」实现与错误口径，两套
-// 平行实现（含 duration 的类型同一性识别）到此收敛——本包只在 pkg 口径
-// 外包一层 field/source 前缀，错误文案由英文短句统一为 pkg 口径（changelog
-// 已注明的行为面）。[]string 的逗号切分**保留在本包**：丢弃空段是本包
-// tag 文法的成文契约（见 FillDefaults 的支持类型说明），与 pkg 原语的
-// 通用切片语义（保留空段、支持数值元素）有意不同，不属重复实现。
+// 标量解析**单源走包内 setFromString**（core#129；治理审计「配置双轨」项
+// 第一步后原语自 pkg/config.SetFromString 下沉为包内私有，实现与错误口径
+// 逐字等价，本包不再 import github.com/oekit/pkg/config）——本包只在
+// 单源口径外包一层 field/source 前缀。[]string 的逗号切分**保留在本包**：
+// 丢弃空段是本包 tag 文法的成文契约（见 FillDefaults 的支持类型说明），
+// 与单源原语的通用切片语义（保留空段、支持数值元素）有意不同，不属重复实现。
 func setScalarFromString(fv reflect.Value, s, source, path string) error {
 	// 标量值解析前去首尾空白（成文契约）；字符串字段经 ApplyEnv 的旁路
 	// （写原始值，core#88）不走本函数，FillDefaults 的字符串默认值在此裁剪。
@@ -611,7 +609,7 @@ func setScalarFromString(fv reflect.Value, s, source, path string) error {
 		fv.Set(out)
 		return nil
 	}
-	if err := pkgconfig.SetFromString(s, fv); err != nil {
+	if err := setFromString(s, fv); err != nil {
 		return pkgerrors.Wrapf(err, "field %q: %s", path, source)
 	}
 	return nil
@@ -630,10 +628,11 @@ func splitCommaList(s string) []string {
 }
 
 // validateRangeField 校验数值字段（含 time.Duration）是否落在 range 区间内。
-// Duration 的类型同一性判定单源在 pkg/config.DurationType（core#129）：
-// 「这个字段是不是时长字段」全矩阵一份答案，标量解析与 range 文法不各判各的。
+// Duration 的类型同一性判定单源在包内 durationType（core#129；自
+// pkg/config.DurationType 下沉，见 scalar.go）：「这个字段是不是时长字段」
+// 全矩阵一份答案，标量解析与 range 文法不各判各的。
 func validateRangeField(fv reflect.Value, rng, path string) error {
-	isDur := fv.Type() == pkgconfig.DurationType
+	isDur := fv.Type() == durationType
 	if !isDur && !isNumericKind(fv.Kind()) {
 		return pkgerrors.Newf("field %q: range tag only applies to numeric fields, got %s", path, fv.Type())
 	}
