@@ -43,9 +43,9 @@ func TestSetFromString_Scalars(t *testing.T) {
 		{"uint64 max", "18446744073709551615", uint64(18446744073709551615), uint64(0)},
 		{"float64", "3.5", 3.5, 0.0},
 		{"float32", "0.25", float32(0.25), float32(0)},
-		{"duration 30s", "30s", time.Duration(30 * time.Second), time.Duration(0)},
-		{"duration composite", "1h30m", time.Duration(90 * time.Minute), time.Duration(0)},
-		{"duration negative", "-5s", time.Duration(-5 * time.Second), time.Duration(0)},
+		{"duration 30s", "30s", 30 * time.Second, time.Duration(0)},
+		{"duration composite", "1h30m", 90 * time.Minute, time.Duration(0)},
+		{"duration negative", "-5s", -5 * time.Second, time.Duration(0)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
