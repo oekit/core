@@ -1,5 +1,11 @@
 
 
+## [v0.20.0] — 2026-11-29
+
+- feat(lifecycle): Manager 相位化注册 API——AddInPhase + Phase 枚举（#265，PR #266）。PhaseDefault/PreClose/Close/Wait/Final 五相位按序执行；Add=PhaseDefault 语义不变（存量测试零改动全绿），晚到任务从「静默跳过」改为「相位已过则尽快执行」绝不静默丢弃；PhaseClose 记录为逆序（LIFO 资源退卷）约定。增量 API 不破坏既有签名——为 bootstrap.App 第二注册表并入 Manager（生命周期双注册表治理项）铺路。
+
+关联问题单：core#265。
+
 ## [transport/hertzbridge/v0.1.1] — 2026-11-29
 
 - fix(transport/hertzbridge): require core v0.18.0 → v0.19.0（#257 连带）——v0.1.0 发布时父仓地板尚未抬升，旧地板使下游 ambiguous import（core@v0.18.0 的模块内仍含同路径包，与独立模块声明冲突）；v0.1.1 修复，消费方 go get github.com/oekit/core/transport/hertzbridge@latest 即得。
