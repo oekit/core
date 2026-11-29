@@ -10,3 +10,13 @@ updates:
       all-deps:
         patterns:
           - "*"
+  # 嵌套模块 transport/hertzbridge 独立 go.mod：不登记则其依赖永远不会被
+  # 提议升级且无任何报错（2026-11-29 audit 发现，治理拆分随行）。
+  - package-ecosystem: gomod
+    directory: /transport/hertzbridge
+    schedule:
+      interval: weekly
+    groups:
+      all-deps:
+        patterns:
+          - "*"
