@@ -1,6 +1,6 @@
-## [Unreleased]
+## [v0.21.0] — 2026-11-30
 
-- refactor(config): 标量解析 setFromString 与 durationType 判定自 pkg/config 下沉为包内私有实现（治理审计「配置双轨」项第一步）——core/config 不再 import github.com/oekit/pkg/config，公开 API 零变化。
+- refactor(config): 标量解析 setFromString 与 durationType 判定自 pkg/config 下沉为包内私有实现（治理审计「配置双轨」项，PR #270）——core/config 不再 import github.com/oekit/pkg/config，公开 API 零变化（go doc main 逐行 diff 为空）。pkg 地板随迁 v0.64.0。
 
 ## [v0.20.0] — 2026-11-29
 
