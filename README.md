@@ -20,6 +20,8 @@ go get github.com/oekit/core@v0.21.0
 
 | 包 | 做什么 |
 |---|---|
+| `chain` | 中间件链原语（Handler/Middleware/Chain/Recovery/Timeout，与 nns-endpoint.Endpoint 同形）——hertz/middleware 与 kitex/chainmw「一份逻辑两端跑」的单源 |
+| `transport` | 协议无关传输上下文（Transporter/Header/Server·Client ctx 存取，仅标准库）+ 嵌套模块 `transport/hertzbridge`（hertz 适配，独立 module 隔离 cloudwego 依赖树） |
 | `governance` | 治理配置模板 schema（retry/timeout_ms/circuit_breaker/limiter）+ `Parse`/`Store`。JSON 形态对 Nacos 友好，hertz/kitex 两侧共用 |
 | `config` | 配置文件加载：`LoadBootstrap[T]`（**etc/ 约定**路径）、`LoadFile`（**任意路径**）、`Unmarshal`（**字节源**）——三者同一条解码线，严格模式诊断面与来源无关（YAML + `${VAR}` 占位符展开 + struct tag `default`/`env`/`range`/`options`/`require` + FieldSet 保留显式零值）、**env 命名策略**（全局前缀 + 逐字段覆盖，接 12-factor 宿主的 `PB_` 约定）、`LoadDotEnv`、env 系列、`ConfigWatcher[T]` 热更新、`OverlayMerge`。只依赖 yaml+logx，零 Nacos |
 | `lifecycle` | 应用生命周期：`App` 契约（hertz/kitex 的 `RunServer` 面向它编程）+ `Manager` 优雅关停（closer/teardown/drain/信号） |
@@ -62,7 +64,7 @@ err = config.LoadBootstrap[MyConfig]("dev",
 - 治理配置的**消费端**在 [oekit/hertz](https://github.com/oekit/hertz)（governance/hertz 动态限流/超时）
   与 [oekit/kitex](https://github.com/oekit/kitex)（GovernanceConfig 热更）
 - 并发原语在 [concurrency](https://github.com/oekit/concurrency)；微工具在 [pkg](https://github.com/oekit/pkg)
-- 本仓零矩阵内依赖
+- 本仓矩阵内依赖见下方「矩阵总览」表（logx、pkg）
 
 
 ## 矩阵总览（23 活跃模块，自动生成）
