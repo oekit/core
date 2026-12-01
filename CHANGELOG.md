@@ -16,9 +16,7 @@
 
 ## [transport/hertzbridge/v0.1.0] — 2026-11-29
 
-- refactor(core)!: transport/hertzbridge 拆为嵌套模块——cloudwego/hertz 出基础层根 go.mod（#257）。#37 重依赖嵌套纪律：core 是基础层（13 仓 require），hertz 却平铺根 go.mod（唯一生产消费点是 hertzbridge 一个子包）——框架版本选择权交给基础层、DESC「transport 仅标准库」承诺被打破。根 go.mod/go.sum 的 cloudwego/hertz 清零（tidy 实测 0 行）；import 路径不变，middleware/transporter 与 hertz/transportx 零改动（抬地板时 go mod tidy 自动补嵌套 require）。BREAKING（模块图）：go get 根模块不再携带 hertzbridge。同 train 首发嵌套 transport/hertzbridge/v0.1.0。另含 fix(chain): Timeout 迟到 panic 上报两处漏网点 errors.As 双路径修复（#255，PR #256）。
-
-关联问题单：core#257。
+- **首版**：自 github.com/oekit/core 拆分为独立嵌套模块（随 core v0.19.0 同 train；首版无旧 API，无迁移面；行为与拆分前一致）。
 
 ## [v0.19.0] — 2026-11-29
 
