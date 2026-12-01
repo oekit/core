@@ -2,7 +2,6 @@ package lifecycle
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -485,12 +484,15 @@ func abortRequested(aborted <-chan struct{}) bool {
 
 // abortShutdown 把被第二枪跳过的剩余任务逐个记账（core#142）：跳过不是
 // 静默的——每条进 Errors()（"skipped, shutdown aborted by signal"）并打
-// Warn，运维从关停报告能看出哪些资源没关成、需要 SIGKILL 后补。teardown
-// 侧沿用前缀游标（消费序 = 切片序）；jobs 侧的消费制是「择优摘除」
-// （见 nextJob），剩余任务 = 仍留在 m.jobs 里的全部（含全部阶段），清点
-// 后整体置空——本次关停已收敛，不会再有任务执行。收尾 shutdownDone 置位
-// （后续 Shutdown 调用 no-op），终态日志 "shutdown aborted by signal" 与
-// 正常 "shutdown completed" 可区分。
+// Warn，运维从关停报告能看出哪些资源没关成、需要 SIGKILL 后补。记账构造
+// 两侧同族统一：pkgerrors.Newf("%s: skipped, shutdown aborted by signal",
+// label)——teardown 侧 label 恒为 "teardown"（与 runFunc("teardown", …)
+// 的 panic 包装口径一致），jobs 侧 label 是资源名；Errors() 消费方可按
+// 后缀子串聚合。teardown 侧沿用前缀游标（消费序 = 切片序）；jobs 侧的
+// 消费制是「择优摘除」（见 nextJob），剩余任务 = 仍留在 m.jobs 里的全部
+// （含全部阶段），清点后整体置空——本次关停已收敛，不会再有任务执行。
+// 收尾 shutdownDone 置位（后续 Shutdown 调用 no-op），终态日志
+// "shutdown aborted by signal" 与正常 "shutdown completed" 可区分。
 func (m *Manager) abortShutdown(teardownDone *int) {
 	for {
 		batch := pendingBatch(&m.mu, &m.teardowns, teardownDone)
@@ -498,7 +500,7 @@ func (m *Manager) abortShutdown(teardownDone *int) {
 			break
 		}
 		for range batch {
-			err := errors.New("teardown skipped: shutdown aborted by signal")
+			err := pkgerrors.Newf("%s: skipped, shutdown aborted by signal", "teardown")
 			m.mu.Lock()
 			m.shutdownErrs = append(m.shutdownErrs, err)
 			m.mu.Unlock()
