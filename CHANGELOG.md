@@ -1,3 +1,7 @@
+## [v0.22.0] — 2026-12-05
+
+- fix: R6 深度审计修复——F2 关停日志 panic 隔离（safeLog + Errors 合成错误，宿主 sink panic 不再中断关停）；F3 ${VAR} 空值/null/~/换行/前导空白/前导 tag 与块标量 fail-closed 拒载（不静默损坏）；F7 ReadyProbe 三处非阻塞 Exited 复核（杜绝死实例注册 TOCTOU）；F8 整数/uint64/Duration range 校验按位宽精确比较（不经 float64）；F11 ConfigWatcher Start(nil) 归一/幂等/先订阅后读+首载门控/拒 nil 解析；F13 ServerIP 与 IsPublicIP 特殊段口径统一（抽 isSpecialUseIP 单源）；F14 governance 严格解码（未知字段/负 MinRequests/schema version）。
+
 ## [v0.21.1] — 2026-12-05
 
 - fix(lifecycle): abortShutdown 记账构造器两侧统一 pkgerrors.Newf 同族句式（#286）——错误文案与错误链口径对齐（同一 abort 原因在两条关闭路径上同形），行为不变、签名不变。
