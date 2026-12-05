@@ -12,7 +12,7 @@ go 1.26.0
 // 隔离方向是「父←子」：只 import core 根的消费者不拉进 hertz。
 require (
 	github.com/cloudwego/hertz v0.10.6
-	github.com/oekit/core v0.21.0
+	github.com/oekit/core v0.21.1
 )
 
 require (
