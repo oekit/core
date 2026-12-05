@@ -23,21 +23,27 @@ var envPattern = regexp.MustCompile(`\$\{([^}:]+)(?::([^}]*))?\}`)
 // as-is (i.e. the literal "${VAR}" string becomes the config value).
 //
 // 替换发生在 YAML 解码**之前**，无法感知占位符所在的标量上下文，因此对会让
-// 值**静默损坏**的替换值 fail-closed 报错（不回显值本身——这类值多半是密钥）：
-// 换行/回车（双引号标量折叠为空格）、前导 `#`（整个值变注释）、` #`
-// （后半截被当注释截断）、前导 `&`/`*`（core#231：被解析成 YAML 锚点 /
-// 别名的标记，值被丢弃或改写）与反斜杠（core#83：双引号标量里
-// `\n`/`\t`/`\\` 被重新解释，值被静默改写）。含 `"` 的值在双引号标量里会破坏配对导致解析
-// 失败，本就 fail-closed——且该解析错误现经 wrapEnvParseError 点名 env 变量
-// （core#83 第二点）。多行证书/含注释符的 token 这类值请经 ApplyEnvOverlay
-// （结构体级注入，无文本上下文问题）传入（core#59）。
+// 值**静默损坏**的替换值 fail-closed 报错（不回显值本身——这类值多半是密钥）。
+// 拦截面（F3 起以**拒载黑名单**表达，不做结构感知）：
+//   - 空串 / `null` / `Null` / `NULL` / `~`：解码为 null——int 变 0、bool 变
+//     false，且 FieldSet 仍把占位符当「显式提供」，default 被跳过；
+//   - 前导 `!`（tag）/ `>`、`|`（块标量指示符）/ `&`、`*`（锚点、别名）/
+//     `#`（注释）/ 空白（缩进与标量结构）：值被重释或丢弃；
+//   - 换行/回车（双引号标量折叠为空格）、` #`（后半截被当注释截断）、反斜杠
+//     （core#83：双引号标量里 `\n`/`\t`/`\\` 被重新解释）。
+//
+// 局限：这是**文本级保守拦截**，引号里的合法字面量（如 `token: "null"`）也
+// 会被一并拒掉——解码前拿不到上下文，误伤是 fail-closed 的代价。后续方向是
+// 结构感知注入（先解析 YAML 节点树，再按标量位置决定是否可以安全替换），届时
+// 本黑名单可收窄为「结构上仍不安全」的残留面。多行证书/含注释符的 token 这类
+// 值现在请经 ApplyEnvOverlay（结构体级注入，无文本上下文问题）传入（core#59）。
 func expandEnv(data []byte) ([]byte, error) {
 	var expandErr error
 	out := envPattern.ReplaceAllFunc(data, func(match []byte) []byte {
 		groups := envPattern.FindSubmatch(match)
 		key := string(groups[1])
 		if val, ok := os.LookupEnv(key); ok {
-			if snippet, reason := yamlCorruptingSequence(val); snippet != "" {
+			if snippet, reason := yamlCorruptingValue(val); snippet != "" {
 				if expandErr == nil {
 					expandErr = pkgerrors.Newf("expand ${%s}: env value contains %s — %s; refusing to load a silently corrupted config value, inject it via ApplyEnvOverlay instead", key, snippet, reason)
 				}
@@ -57,16 +63,44 @@ func expandEnv(data []byte) ([]byte, error) {
 	return out, nil
 }
 
-// yamlCorruptingSequence 找出替换值里会被 YAML 静默重释的字符序列：
+// yamlCorruptingValue 找出替换值里会被 YAML 静默重释的值形态：
 // 返回 (特征描述, 后果说明)；干净值返回 ("", "")。判定集与 expandEnv 的
-// 拦截清单一致——只拦「解析成功但值已损坏」的静默失败面（core#59；
-// 反斜杠转义是 core#83 补的残留面）。
-func yamlCorruptingSequence(val string) (snippet, reason string) {
+// 拦截清单一致——只拦「解析成功但值已损坏」的静默失败面（core#59；F3 补齐
+// 空值/null 与前导 tag/块标量/空白面；反斜杠转义是 core#83 补的残留面）。
+func yamlCorruptingValue(val string) (snippet, reason string) {
+	if val == "" {
+		// F3：`PORT=` + `port: ${PORT}` → `port:` 解成 null；int 0 / bool false
+		// 落进字段，FieldSet 仍标记为显式提供，default 被跳过。
+		return "an empty value", "YAML decodes an empty scalar as null: ints become 0 and bools become false, and FieldSet still counts the placeholder as explicitly provided so defaults are skipped"
+	}
+	switch val {
+	case "null", "Null", "NULL", "~":
+		// F3：YAML 1.2 core schema 的 null 字面量（大小写变体与 ~）。
+		return "a YAML null literal", "YAML decodes it as null: ints become 0 and bools become false, and FieldSet still counts the placeholder as explicitly provided so defaults are skipped"
+	}
 	if strings.ContainsAny(val, "\n\r") {
 		return "a line break", "YAML folds line breaks to spaces inside quoted scalars"
 	}
+	if val[0] == ' ' || val[0] == '\t' {
+		// F3：前导空白在未引号标量里是缩进/结构的一部分（多行时甚至改变
+		// 文档结构导致解析失败）；无法感知上下文 ⇒ 一律拒载。
+		return "leading whitespace", "YAML treats leading whitespace as indentation or scalar structure; the value can be folded, re-indented or make the document unparseable"
+	}
 	if strings.HasPrefix(val, "#") {
 		return "a leading '#'", "YAML parses the entire value as a comment leaving the field empty"
+	}
+	if strings.HasPrefix(val, "!") {
+		// F3：`token: ${T}` + T="!foo" → YAML tag；标量被重释（文档缺失时
+		// 解成空/自定义 tag），字符串字段静默变空。
+		return "a leading '!'", "YAML parses it as a tag and reinterprets the scalar (the literal value is dropped or decoded as another type)"
+	}
+	if strings.HasPrefix(val, ">") {
+		// F3：`>` 是折叠块标量指示符，后续行文本取代字面值。
+		return "a leading '>'", "YAML parses it as a folded block scalar indicator, replacing the literal value with the following block text"
+	}
+	if strings.HasPrefix(val, "|") {
+		// F3：`|` 是字面块标量指示符，值形态被改写。
+		return "a leading '|'", "YAML parses it as a literal block scalar indicator, replacing the literal value with the following block text"
 	}
 	if strings.HasPrefix(val, "&") {
 		// core#231：`token: ${TOKEN}` + TOKEN="&foo" → `token: &foo` 被解析成
