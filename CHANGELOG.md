@@ -1,3 +1,7 @@
+## [v0.21.1] — 2026-12-05
+
+- fix(lifecycle): abortShutdown 记账构造器两侧统一 pkgerrors.Newf 同族句式（#286）——错误文案与错误链口径对齐（同一 abort 原因在两条关闭路径上同形），行为不变、签名不变。
+
 ## [v0.21.0] — 2026-11-30
 
 - refactor(config): 标量解析 setFromString 与 durationType 判定自 pkg/config 下沉为包内私有实现（治理审计「配置双轨」项，core#270）——core/config 不再 import github.com/oekit/pkg/config，公开 API 零变化（go doc main 逐行 diff 为空）。pkg 地板随迁 v0.65.0。
