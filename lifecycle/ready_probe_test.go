@@ -383,6 +383,11 @@ func TestReadyProbe_GateExitedAbortedByShutdown(t *testing.T) {
 // TestReadyProbe_ConnectedButExited 建连后退出复核（#120/#131）：探活连上了
 // 监听器、但本进程 server 已退出（典型：端口被他人占用，本进程 bind 失败）
 // → 按启动失败返回，绝不回调 OnReady——否则把不属于自己的实例注册出去。
+//
+// F7 起入口复核先于 dial：预关闭的 Exited 在入口即被拦下（连 dial 都不再
+// 发起），错误文案从 "connected but server already exited" 变为同族的
+// "server exited before ready probe passed"。断言改为共用前缀 "server
+// exited"；dialLoop 的 connected 分支文案保留给「建连后退出」的窗口。
 func TestReadyProbe_ConnectedButExited(t *testing.T) {
 	_, addr := probeOpenListener(t) // dial 必成功
 	readyCalled := false
@@ -390,11 +395,11 @@ func TestReadyProbe_ConnectedButExited(t *testing.T) {
 	p := NewReadyProbe(WithProbeTimeout(2 * time.Second))
 	err := p.Run(context.Background(), ProbeRequest{
 		Target:  staticTarget("tcp", addr, nil),
-		Exited:  closedChan(), // 建连成功后复核到已退出
+		Exited:  closedChan(), // 已退出：入口复核即拦下
 		OnReady: func(context.Context) { readyCalled = true },
 	})
-	if err == nil || !strings.Contains(err.Error(), "connected but server already exited") {
-		t.Fatalf("Run err = %v, want connected but server already exited", err)
+	if err == nil || !strings.Contains(err.Error(), "server exited") {
+		t.Fatalf("Run err = %v, want server exited", err)
 	}
 	if errors.Is(err, ErrProbeAborted) {
 		t.Errorf("退出复核失败被误标为 ErrProbeAborted: %v", err)

@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"math/big"
 	"os"
 	"reflect"
 	"regexp"
@@ -631,106 +632,205 @@ func splitCommaList(s string) []string {
 // Duration 的类型同一性判定单源在包内 durationType（core#129；自
 // pkg/config.DurationType 下沉，见 scalar.go）：「这个字段是不是时长字段」
 // 全矩阵一份答案，标量解析与 range 文法不各判各的。
+//
+// F8：整数（含 Duration 的 int64）与无符号整数分支**不走 float64**——2^53
+// 之后相邻整数在 float64 里被舍入成同一个值，边界内外无法区分（`int64`
+// 值 2^53+1 对 `[0,2^53]` 曾被误放行；uint64 最大值同理）。精确分支用
+// math/big.Rat 比较（边界支持小数，整数值按位宽无损转换），报错用原值
+// 十进制文本（非科学计数法）。浮点字段仍走 float64（其值域本就不精确）。
 func validateRangeField(fv reflect.Value, rng, path string) error {
 	isDur := fv.Type() == durationType
 	if !isDur && !isNumericKind(fv.Kind()) {
 		return pkgerrors.Newf("field %q: range tag only applies to numeric fields, got %s", path, fv.Type())
 	}
+	if !isDur && (fv.Kind() == reflect.Float32 || fv.Kind() == reflect.Float64) {
+		return validateFloatRangeField(fv, rng, path)
+	}
+	return validateIntegerRangeField(fv, rng, path, isDur)
+}
 
-	// Duration 字段边界用 duration 文法；普通数值字段边界用十进制数（支持小数）。
+// validateFloatRangeField 是浮点字段的 range 校验（历史路径，语义不变）。
+func validateFloatRangeField(fv reflect.Value, rng, path string) error {
 	parseBound := func(s string) (float64, error) {
-		if isDur {
-			d, err := time.ParseDuration(s)
-			if err != nil {
-				return 0, pkgerrors.Newf("invalid duration bound %q (duration fields need time.ParseDuration syntax like 30s)", s)
-			}
-			return float64(d), nil
-		}
 		f, err := strconv.ParseFloat(s, 64)
 		if err != nil {
 			return 0, pkgerrors.Newf("invalid numeric bound %q", s)
 		}
 		return f, nil
 	}
-
 	low, high, lowInc, highInc, err := parseInterval(rng, parseBound)
 	if err != nil {
 		return pkgerrors.Wrapf(err, "field %q: invalid range tag %q", path, rng)
 	}
 
-	var val float64
-	switch {
-	case isDur || isSignedKind(fv.Kind()):
-		val = float64(fv.Int())
-	case fv.Kind() == reflect.Float32 || fv.Kind() == reflect.Float64:
-		val = fv.Float()
-	default: // 无符号整数
-		val = float64(fv.Uint())
-	}
-
+	val := fv.Float()
 	outOfRange := (low != nil && ((lowInc && val < *low) || (!lowInc && val <= *low))) ||
 		(high != nil && ((highInc && val > *high) || (!highInc && val >= *high)))
 	if !outOfRange {
 		return nil
 	}
 	valStr := strconv.FormatFloat(val, 'g', -1, 64)
-	if isDur {
-		valStr = time.Duration(int64(val)).String()
+	return pkgerrors.Newf("field %q: value %s out of range %s", path, valStr, strings.TrimSpace(rng))
+}
+
+// validateIntegerRangeField 是整数/无符号整数/Duration 的精确 range 校验
+// （F8）：边界与值都转成 math/big.Rat 后按大小比较，不经过 float64。
+// 边界文法与浮点路径一致（十进制数，支持小数与指数；Duration 走
+// time.ParseDuration），只是不扩展 big.Rat 自带的分数形式 "a/b"。
+func validateIntegerRangeField(fv reflect.Value, rng, path string, isDur bool) error {
+	parseBound := func(s string) (big.Rat, error) {
+		if isDur {
+			d, err := time.ParseDuration(s)
+			if err != nil {
+				return big.Rat{}, pkgerrors.Newf("invalid duration bound %q (duration fields need time.ParseDuration syntax like 30s)", s)
+			}
+			return *new(big.Rat).SetInt64(int64(d)), nil
+		}
+		// big.Rat 接受 "1/2" 这类分数文法，strconv.ParseFloat 不认——精确
+		// 比较路径不得悄悄扩展 range 文法。
+		if strings.Contains(s, "/") {
+			return big.Rat{}, pkgerrors.Newf("invalid numeric bound %q", s)
+		}
+		r, ok := new(big.Rat).SetString(s)
+		if !ok {
+			return big.Rat{}, pkgerrors.Newf("invalid numeric bound %q", s)
+		}
+		return *r, nil
+	}
+
+	parts, err := parseIntervalParts(rng)
+	if err != nil {
+		return pkgerrors.Wrapf(err, "field %q: invalid range tag %q", path, rng)
+	}
+	low, high, err := parseIntervalBounds(parts, parseBound, func(a, b big.Rat) int { return a.Cmp(&b) })
+	if err != nil {
+		return pkgerrors.Wrapf(err, "field %q: invalid range tag %q", path, rng)
+	}
+
+	var val *big.Rat
+	var valStr string
+	if isDur || isSignedKind(fv.Kind()) {
+		n := fv.Int()
+		val = new(big.Rat).SetInt64(n)
+		if isDur {
+			// Duration 的「原值文本」就是 Duration.String（30s / 1h30m）。
+			valStr = time.Duration(n).String()
+		} else {
+			valStr = strconv.FormatInt(n, 10)
+		}
+	} else { // 无符号整数
+		u := fv.Uint()
+		val = new(big.Rat).SetInt(new(big.Int).SetUint64(u))
+		valStr = strconv.FormatUint(u, 10)
+	}
+
+	var lowCmp, highCmp int
+	if low != nil {
+		lowCmp = val.Cmp(low)
+	}
+	if high != nil {
+		highCmp = val.Cmp(high)
+	}
+	outOfRange := (low != nil && ((parts.lowInc && lowCmp < 0) || (!parts.lowInc && lowCmp <= 0))) ||
+		(high != nil && ((parts.highInc && highCmp > 0) || (!parts.highInc && highCmp >= 0)))
+	if !outOfRange {
+		return nil
 	}
 	return pkgerrors.Newf("field %q: value %s out of range %s", path, valStr, strings.TrimSpace(rng))
 }
 
-// parseInterval 解析 range 文法 `[a,b]`/`(a,b)`/`[a,b)`/`(a,b]`/`[a,)`/`(,b]`，
-// 返回上下界（nil 表示该侧无界）与两侧是否闭区间。
+// intervalParts 是 range 文法的语法分解（两侧边界文本 + 开闭标记），供
+// float64 与精确有理数两条比较路径共用——区间语法只有一份实现。
+type intervalParts struct {
+	left, right string
+	hasLeft     bool
+	hasRight    bool
+	lowInc      bool
+	highInc     bool
+}
+
+// parseIntervalParts 解析 range 文法 `[a,b]`/`(a,b)`/`[a,b)`/`(a,b]`/`[a,)`/
+// `(,b]` 的语法骨架；边界值解析由调用方按字段类型完成。
 // 区间必须以 `[` 或 `(` 开头、以 `]` 或 `)` 结尾——`]a,b[` 这类反向括号写法
 // 不支持（开侧用空边界表达，如 `[a,)`），报 "must start with '[' or '('"。
-func parseInterval(rng string, parseBound func(string) (float64, error)) (low, high *float64, lowInc, highInc bool, err error) {
+func parseIntervalParts(rng string) (intervalParts, error) {
 	s := strings.TrimSpace(rng)
 	if len(s) < 2 {
-		return nil, nil, false, false, pkgerrors.New("too short")
+		return intervalParts{}, pkgerrors.New("too short")
 	}
+	var p intervalParts
 	switch s[0] {
 	case '[':
-		lowInc = true
+		p.lowInc = true
 	case '(':
 	default:
-		return nil, nil, false, false, pkgerrors.New("must start with '[' or '('")
+		return intervalParts{}, pkgerrors.New("must start with '[' or '('")
 	}
 	switch s[len(s)-1] {
 	case ']':
-		highInc = true
+		p.highInc = true
 	case ')':
 	default:
-		return nil, nil, false, false, pkgerrors.New("must end with ']' or ')'")
+		return intervalParts{}, pkgerrors.New("must end with ']' or ')'")
 	}
 
 	parts := strings.Split(s[1:len(s)-1], ",")
 	if len(parts) != 2 {
-		return nil, nil, false, false, pkgerrors.Newf(`expected form "[a,b]", got %q`, s)
+		return intervalParts{}, pkgerrors.Newf(`expected form "[a,b]", got %q`, s)
 	}
-	left := strings.TrimSpace(parts[0])
-	right := strings.TrimSpace(parts[1])
-	if left == "" && right == "" {
-		return nil, nil, false, false, pkgerrors.New("both bounds are empty")
+	p.left = strings.TrimSpace(parts[0])
+	p.right = strings.TrimSpace(parts[1])
+	p.hasLeft = p.left != ""
+	p.hasRight = p.right != ""
+	if !p.hasLeft && !p.hasRight {
+		return intervalParts{}, pkgerrors.New("both bounds are empty")
 	}
-	if left != "" {
-		v, perr := parseBound(left)
+	return p, nil
+}
+
+// parseIntervalBounds 按调用方提供的解析器把 intervalParts 的边界文本转成
+// 值，并用 cmp 校验下界不大于上界。返回 nil 指针表示该侧无界。
+func parseIntervalBounds[T any](p intervalParts, parseBound func(string) (T, error), cmp func(a, b T) int) (low, high *T, err error) {
+	if p.hasLeft {
+		v, perr := parseBound(p.left)
 		if perr != nil {
-			return nil, nil, false, false, pkgerrors.Wrapf(perr, "lower bound")
+			return nil, nil, pkgerrors.Wrapf(perr, "lower bound")
 		}
 		low = &v
 	}
-	if right != "" {
-		v, perr := parseBound(right)
+	if p.hasRight {
+		v, perr := parseBound(p.right)
 		if perr != nil {
-			return nil, nil, false, false, pkgerrors.Wrapf(perr, "upper bound")
+			return nil, nil, pkgerrors.Wrapf(perr, "upper bound")
 		}
 		high = &v
 	}
-	if low != nil && high != nil && *low > *high {
-		return nil, nil, false, false, pkgerrors.Newf("lower bound %g greater than upper bound %g", *low, *high)
+	if low != nil && high != nil && cmp(*low, *high) > 0 {
+		return nil, nil, pkgerrors.Newf("lower bound %s greater than upper bound %s", p.left, p.right)
 	}
-	return low, high, lowInc, highInc, nil
+	return low, high, nil
+}
+
+// parseInterval 解析 range 文法并返回 float64 边界（浮点字段路径）。
+func parseInterval(rng string, parseBound func(string) (float64, error)) (low, high *float64, lowInc, highInc bool, err error) {
+	p, err := parseIntervalParts(rng)
+	if err != nil {
+		return nil, nil, false, false, err
+	}
+	low, high, err = parseIntervalBounds(p, parseBound, func(a, b float64) int {
+		switch {
+		case a < b:
+			return -1
+		case a > b:
+			return 1
+		default:
+			return 0
+		}
+	})
+	if err != nil {
+		return nil, nil, false, false, err
+	}
+	return low, high, p.lowInc, p.highInc, nil
 }
 
 // isSignedKind 判断是否符号整数 kind（含 time.Duration 的 Int64）。

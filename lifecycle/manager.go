@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -29,6 +30,53 @@ type logSink interface {
 	Error(msg string, keysAndValues ...any)
 }
 
+// safeLog 是 Manager 全部日志调用的唯一出口：宿主注入的 logSink（WithLogger
+// 接受任意 slog.Handler，第三方日志 SDK 内部错误 / 并发 map 写 / 序列化故障
+// 都可能让它 panic）在 Handle 内 panic 时，不把「打日志」变成关停流程的
+// 致命点——panic 就地收编为合成错误（进 Errors()，并降级写 stderr 留痕），
+// 关停继续往下走。
+//
+// 为什么必须隔离（F2）：关停主路径上的首个 Info 在 sync.Once 体内，panic
+// 直接炸穿 Shutdown——0 个 closer 执行、Errors() 空、Once 已消费导致后续
+// 调用静默 no-op，进程留在「已停收请求、资源全没关」的半死状态。收编单源
+// 与 runFunc/runCloser 同款：pkg/errors.Recovered（core#136），panic 值身份
+// 经 Unwrap 保留（errors.Is 可直达注入的哨兵）。
+//
+// 记账走 errMu 而非 m.mu：日志调用点在关停路径上分布很广，本方法必须能在
+// 任何锁状态下安全调用（尤其未来若在 m.mu 内补日志，不能死锁）。
+func (m *Manager) safeLog(level slog.Level, msg string, keysAndValues ...any) {
+	defer func() {
+		if perr := pkgerrors.Recovered(recover()); perr != nil {
+			m.recordLogPanic(msg, perr)
+		}
+	}()
+	switch level {
+	case slog.LevelWarn:
+		m.logger.Warn(msg, keysAndValues...)
+	case slog.LevelError:
+		m.logger.Error(msg, keysAndValues...)
+	default:
+		m.logger.Info(msg, keysAndValues...)
+	}
+}
+
+// recordLogPanic 把日志出口的 panic 记为关停错误（Errors() 可观测），并
+// 尽力在宿主日志面补一条 Warn：仅某一级/某类消息会 panic 的 sink（例如
+// Info 炸、Warn 正常）经这一条仍能留下现场——补记自身再 panic 也绝不能
+// 逃出收编出口（内层 recover 无条件吞掉）。最后降级写 stderr：整个日志
+// 管线都坏掉时，os.Stderr 是唯一可靠的留痕通道（写失败仅忽略）。
+func (m *Manager) recordLogPanic(msg string, perr error) {
+	err := pkgerrors.Wrapf(perr, "log sink panicked while logging %q", msg)
+	m.errMu.Lock()
+	m.shutdownErrs = append(m.shutdownErrs, err)
+	m.errMu.Unlock()
+	func() {
+		defer func() { _ = recover() }()
+		m.logger.Warn("log sink panicked (isolated)", logkey.Err, err, "original_message", msg)
+	}()
+	_, _ = fmt.Fprintf(os.Stderr, "lifecycle: %v\n", err)
+}
+
 // ManagerOption 配置 Manager 的函数选项。
 type ManagerOption func(*Manager)
 
@@ -52,7 +100,12 @@ type Manager struct {
 	once         sync.Once
 	mu           sync.Mutex
 	teardowns    []func()
+
+	// errMu 只保护 shutdownErrs：与 mu 解耦，使日志 panic 的记账（safeLog）
+	// 不依赖调用点的持锁状态（见 safeLog 的论证）。
+	errMu        sync.Mutex
 	shutdownErrs []error
+
 	shutdownDone atomic.Bool
 	logger       logSink
 	jobSeq       int64 // 任务注册序（mu 保护）：同阶段内的执行位次来源
@@ -269,7 +322,7 @@ func defaultListenSignals() []os.Signal {
 // 那样的测试既不可靠也不安全）。
 func (m *Manager) listenLoop(ch <-chan os.Signal) {
 	sig := <-ch
-	m.logger.Info("received signal", "signal", sig)
+	m.safeLog(slog.LevelInfo, "received signal", "signal", sig)
 
 	// 顺序不可颠倒：先停收新请求，再排空。accepting 仍为 true 时 refCount
 	// 会持续被新请求抬起 ⇒ drain 永远等不到归零（只能在 drainTimeout 上
@@ -307,12 +360,12 @@ func (m *Manager) shutdownWithSignal(abort <-chan os.Signal) {
 		go func() {
 			defer func() {
 				if perr := pkgerrors.Recovered(recover()); perr != nil {
-					m.logger.Warn("shutdown signal watcher panicked (isolated)", logkey.Err, perr.Error())
+					m.safeLog(slog.LevelWarn, "shutdown signal watcher panicked (isolated)", logkey.Err, perr.Error())
 				}
 			}()
 			select {
 			case sig := <-abort:
-				m.logger.Warn("received signal during shutdown, aborting remaining close tasks", "signal", sig)
+				m.safeLog(slog.LevelWarn, "received signal during shutdown, aborting remaining close tasks", "signal", sig)
 				// 先关旗标再取消：aborted 关闭 → cancel → closer 观察到取消
 				// → 主循环回到任务间检查——这条 happens-before 链保证任何
 				// 「因取消而返回」的时点，跳过旗标已可见（反序则存在主循环
@@ -355,7 +408,7 @@ func (m *Manager) drainWithSignal(abort <-chan os.Signal) {
 		defer close(drained)
 		defer func() {
 			if perr := pkgerrors.Recovered(recover()); perr != nil {
-				m.logger.Warn("drain goroutine panicked (isolated)", logkey.Err, perr.Error())
+				m.safeLog(slog.LevelWarn, "drain goroutine panicked (isolated)", logkey.Err, perr.Error())
 			}
 		}()
 		m.Drain(ctx)
@@ -364,7 +417,7 @@ func (m *Manager) drainWithSignal(abort <-chan os.Signal) {
 	select {
 	case <-drained:
 	case sig := <-abort:
-		m.logger.Warn("received signal during drain, closing anyway",
+		m.safeLog(slog.LevelWarn, "received signal during drain, closing anyway",
 			"signal", sig, "pending", m.GetRefCount())
 		cancel()
 		<-drained // 等 Drain 观察到取消并返回，避免与其日志/状态竞争
@@ -405,7 +458,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 func (m *Manager) runShutdown(ctx context.Context, aborted <-chan struct{}) {
 	// 1. 停止接受新请求（与 Acquire 互斥，确保不会有请求被漏算）
 	m.stopAccepting()
-	m.logger.Info("stopped accepting new requests")
+	m.safeLog(slog.LevelInfo, "stopped accepting new requests")
 
 	// teardown 游标提前到函数级：abortShutdown 需要把「未消费的剩余
 	// teardown」按同一游标口径记为 skipped（core#142）。jobs 侧无游标：
@@ -430,10 +483,10 @@ func (m *Manager) runShutdown(ctx context.Context, aborted <-chan struct{}) {
 				return
 			}
 			if err := runFunc("teardown", fn); err != nil {
-				m.mu.Lock()
+				m.errMu.Lock()
 				m.shutdownErrs = append(m.shutdownErrs, err)
-				m.mu.Unlock()
-				m.logger.Error("teardown failed", logkey.Err, err)
+				m.errMu.Unlock()
+				m.safeLog(slog.LevelError, "teardown failed", logkey.Err, err)
 			}
 		}
 	}
@@ -455,17 +508,17 @@ func (m *Manager) runShutdown(ctx context.Context, aborted <-chan struct{}) {
 			break
 		}
 		if err := m.runCloser(j, ctx); err != nil {
-			m.mu.Lock()
+			m.errMu.Lock()
 			m.shutdownErrs = append(m.shutdownErrs, pkgerrors.Wrapf(err, "%s", j.name))
-			m.mu.Unlock()
-			m.logger.Error("resource close failed", "resource", j.name, logkey.Err, err)
+			m.errMu.Unlock()
+			m.safeLog(slog.LevelError, "resource close failed", "resource", j.name, logkey.Err, err)
 		} else {
-			m.logger.Info("resource closed", "resource", j.name)
+			m.safeLog(slog.LevelInfo, "resource closed", "resource", j.name)
 		}
 	}
 
 	m.shutdownDone.Store(true)
-	m.logger.Info("shutdown completed")
+	m.safeLog(slog.LevelInfo, "shutdown completed")
 }
 
 // abortRequested 非阻塞探测第二枪（core#142）。nil 通道 = 公开 Shutdown
@@ -501,10 +554,10 @@ func (m *Manager) abortShutdown(teardownDone *int) {
 		}
 		for range batch {
 			err := pkgerrors.Newf("%s: skipped, shutdown aborted by signal", "teardown")
-			m.mu.Lock()
+			m.errMu.Lock()
 			m.shutdownErrs = append(m.shutdownErrs, err)
-			m.mu.Unlock()
-			m.logger.Warn("teardown skipped by shutdown abort")
+			m.errMu.Unlock()
+			m.safeLog(slog.LevelWarn, "teardown skipped by shutdown abort")
 		}
 	}
 	m.mu.Lock()
@@ -513,13 +566,13 @@ func (m *Manager) abortShutdown(teardownDone *int) {
 	m.mu.Unlock()
 	for _, j := range remaining {
 		err := pkgerrors.Newf("%s: skipped, shutdown aborted by signal", j.name)
-		m.mu.Lock()
+		m.errMu.Lock()
 		m.shutdownErrs = append(m.shutdownErrs, err)
-		m.mu.Unlock()
-		m.logger.Warn("resource close skipped by shutdown abort", "resource", j.name)
+		m.errMu.Unlock()
+		m.safeLog(slog.LevelWarn, "resource close skipped by shutdown abort", "resource", j.name)
 	}
 	m.shutdownDone.Store(true)
-	m.logger.Warn("shutdown aborted by signal")
+	m.safeLog(slog.LevelWarn, "shutdown aborted by signal")
 }
 
 // nextJob 锁内选出并摘除下一个待执行任务：跨阶段取 Phase 数值序最小者，
@@ -670,18 +723,18 @@ func (m *Manager) waitForRequests(ctx context.Context) {
 	for {
 		refCount := m.refCount.Load()
 		if refCount <= 0 {
-			m.logger.Info("all requests completed")
+			m.safeLog(slog.LevelInfo, "all requests completed")
 			return
 		}
 
 		if !deadline.IsZero() && time.Now().After(deadline) {
-			m.logger.Warn("timeout waiting for requests", "pending", refCount)
+			m.safeLog(slog.LevelWarn, "timeout waiting for requests", "pending", refCount)
 			return
 		}
 
 		select {
 		case <-ctx.Done():
-			m.logger.Warn("context cancelled, requests still pending", "pending", refCount)
+			m.safeLog(slog.LevelWarn, "context cancelled, requests still pending", "pending", refCount)
 			return
 		case <-ticker.C:
 			// 继续等待
@@ -690,13 +743,15 @@ func (m *Manager) waitForRequests(ctx context.Context) {
 }
 
 // Errors 返回 Shutdown 过程中收集的错误：teardown 失败（含 panic）、
-// closer job 失败（返回 error 或 panic）与被 Listen 第二枪跳过的剩余任务
-// （"skipped, shutdown aborted by signal"，core#142），按发生顺序排列。
+// closer job 失败（返回 error 或 panic）、被 Listen 第二枪跳过的剩余任务
+// （"skipped, shutdown aborted by signal"，core#142）以及**日志出口 panic**
+// 的合成错误（"log sink panicked while logging ..."，F2：关停不因打日志
+// 失败而中断，但故障必须可观测），按发生顺序排列。
 // 不会触发 Shutdown；如需触发请显式调用 Shutdown。
 // 返回的是副本，调用方修改不影响内部状态。
 func (m *Manager) Errors() []error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.errMu.Lock()
+	defer m.errMu.Unlock()
 	errs := make([]error, len(m.shutdownErrs))
 	copy(errs, m.shutdownErrs)
 	return errs

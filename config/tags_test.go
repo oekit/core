@@ -593,19 +593,26 @@ func TestApplyEnvPreservesWhitespace(t *testing.T) {
 		t.Errorf("blank env must be treated as unset, got %q", c2.Token)
 	}
 
-	// 与 ${VAR} 文本替换路径同值：同一 env 值两条路径结果一致
-	t.Setenv("WS_TOKEN", "  pa ss  ")
+	// 与 ${VAR} 文本替换路径同值：同一 env 值两条路径结果一致。
+	// F3 起文本替换路径对**前导**空白 fail-closed（解码前无法感知标量上下文，
+	// 未引号标量里前导空白是缩进/结构；见 TestExpandEnv_RejectsYAMLCorruptingValues），
+	// 这里改用无前导空白、带内部与尾随空白的值验证两条路径都不裁剪。
+	t.Setenv("WS_TOKEN", "pa ss  ")
 	var viaText struct {
 		Token string `yaml:"token"`
 	}
 	if err := Unmarshal([]byte(`token: "${WS_TOKEN}"`), &viaText); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if viaText.Token != "  pa ss  " {
+	if viaText.Token != "pa ss  " {
 		t.Errorf("text path mangled the value: %q", viaText.Token)
 	}
-	if viaText.Token != "  pa ss  " || c.Token != "  pa ss  " {
-		t.Errorf("two env paths diverge: tag path %q vs text path %q", c.Token, viaText.Token)
+	var viaEnv cfg
+	if err := ApplyEnv(&viaEnv); err != nil {
+		t.Fatalf("ApplyEnv: %v", err)
+	}
+	if viaEnv.Token != "pa ss  " || viaEnv.Token != viaText.Token {
+		t.Errorf("two env paths diverge: tag path %q vs text path %q", viaEnv.Token, viaText.Token)
 	}
 }
 
