@@ -197,7 +197,12 @@ type ProbeRequest struct {
 	// Exited 是**退出复核信号**：建连成功后复核该通道未关闭再回调——探活连上
 	// 的可能是**他人**占着同端口的监听器，而本进程 server 实际已启动失败
 	// （端口归属 TOCTOU，#120/#131），此时回调会把不属于自己的实例注册到注册
-	// 中心。nil = 无复核。等门期间该通道关闭同样按启动失败处理。
+	// 中心。nil = 无复核。
+	//
+	// F7 起复核不只在建连后：Run 入口、waitGate 入口（含 Started=nil 的立即
+	// 就绪路径）与 OnReady 调用前都做非阻塞复核——无拨号目标时此前完全绕过
+	// 退出复核，「Exited 已关闭仍回调 OnReady」的窗口不存在了。等门期间该通道
+	// 关闭同样按启动失败处理。
 	Exited <-chan struct{}
 
 	// OnReady 就绪回调，探活通过后以 Run 收到的 ctx 调用一次；nil 合法（纯
@@ -232,24 +237,70 @@ func (p *ReadyProbe) Run(ctx context.Context, req ProbeRequest) error {
 
 	timeout := p.timeout()
 	deadline := time.Now().Add(timeout)
+	// F7 入口复核：Exited 已关闭 / ctx 已取消就不再进入等待与回调。无拨号
+	// 目标 + Started=nil 的退化路径此前绕过 waitGate 的 Exited 复核，直接
+	// 回调 OnReady——server 启动失败/已退出仍会把死实例注册出去。
+	if err := checkReadySignal(ctx, req.Exited, addr); err != nil {
+		return err
+	}
 	if err := p.waitGate(ctx, req, deadline, addr, timeout); err != nil {
 		return err
 	}
 	if addr == "" {
 		// 无拨号目标：就绪门通过即视为就绪，直接回调（对称 hertz #131）——
-		// 仍受同一总超时与关停语义约束（见 waitGate）。
-		return p.callOnReady(ctx, req)
+		// 仍受同一总超时与关停语义约束（见 waitGate / checkReadySignal）。
+		return p.callOnReady(ctx, req, addr)
 	}
 	return p.dialLoop(ctx, req, deadline, network, addr, timeout)
+}
+
+// probeExitErr 是退出复核的统一错误构造：无拨号目标时点名 no dial target
+// （与等门超时文案同族），有地址时带 addr——两种形态都明确「server 已退出」
+// 而不是把根因伪装成探活超时。
+func probeExitErr(addr string) error {
+	if addr == "" {
+		return fmt.Errorf("ready probe: server exited before ready probe passed (no dial target)")
+	}
+	return fmt.Errorf("ready probe: server exited before ready probe passed, addr=%s", addr)
+}
+
+// checkReadySignal 非阻塞复核 Exited 与 ctx（F7）：nil 返回表示可以继续走向
+// 就绪，非 nil 是终态错误。Exited 已关闭且 ctx 同时取消时关停优先
+// （ErrProbeAborted，#48）——正常关停不该被记成启动失败。nil Exited 不参与
+// 复核（nil channel 的 receive 永不就绪）。
+//
+// 复核点：Run 入口、waitGate 入口、OnReady 调用前（callOnReady）。三处共用
+// 同一判定，Exited 通道关闭后「就绪可能」不再存在，任何窗口都不能漏。
+func checkReadySignal(ctx context.Context, exited <-chan struct{}, addr string) error {
+	if exited != nil {
+		select {
+		case <-exited:
+			if ctx.Err() != nil {
+				return ErrProbeAborted
+			}
+			return probeExitErr(addr)
+		default:
+		}
+	}
+	if ctx.Err() != nil {
+		return ErrProbeAborted
+	}
+	return nil
 }
 
 // waitGate 等待正向就绪门（Started），nil = 无门立即通过。
 //
 // 关停优先（#48）：每个失败分支先复核 ctx.Err()，避免「关停与超时/退出同时
-// 发生」时把正常关停误报成启动失败。Exited 为 nil 时该分支永不就绪（nil
-// channel 的 receive 不参与 select 竞争），无复核信号的门等待照常工作。
+// 发生」时把正常关停误报成启动失败。Started 为 nil 时入口先做一次非阻塞
+// Exited/ctx 复核（F7：无门=立即就绪，不能跳过退出复核）；Exited 为 nil 时
+// 该分支永不就绪（nil channel 的 receive 不参与 select 竞争），无复核信号的
+// 门等待照常工作。
 func (p *ReadyProbe) waitGate(ctx context.Context, req ProbeRequest, deadline time.Time, addr string, timeout time.Duration) error {
+	if err := checkReadySignal(ctx, req.Exited, addr); err != nil {
+		return err
+	}
 	if req.Started == nil {
+		// 无门 = 立即通过；上面的复核已覆盖 Exited/ctx 的到达窗口。
 		return nil
 	}
 	timer := time.NewTimer(time.Until(deadline))
@@ -263,7 +314,7 @@ func (p *ReadyProbe) waitGate(ctx context.Context, req ProbeRequest, deadline ti
 		}
 		// server 在探活通过前退出（典型：端口归属预检后被抢占 ⇒ bind 失败
 		// ⇒ Run 返回 error）：按启动失败处理，绝不回调 OnReady（#120）。
-		return fmt.Errorf("ready probe: server exited before ready probe passed, addr=%s", addr)
+		return probeExitErr(addr)
 	case <-ctx.Done():
 		return ErrProbeAborted
 	case <-timer.C:
@@ -305,7 +356,7 @@ func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline ti
 				// （#48；kitex 侧原有守则，hertz 侧同样受益）。
 				return ErrProbeAborted
 			}
-			return p.callOnReady(ctx, req)
+			return p.callOnReady(ctx, req, addr)
 		}
 		// 关停优先于超时：ctx 已取消 ⇒ 探活被正常关停打断，不是启动失败（#48）。
 		if ctx.Err() != nil {
@@ -326,7 +377,15 @@ func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline ti
 // 单源走 pkg/errors.Recovered（core#136，与 manager.go 的 runFunc/runCloser
 // 同款口径）：panic(err) 时身份不丢（Unwrap 透传，errors.Is/As 可直达业务侧
 // panic 出去的原始错误），文本形态 "panic: %T: %v"。
-func (p *ReadyProbe) callOnReady(ctx context.Context, req ProbeRequest) (err error) {
+//
+// F7：回调前最后一跳再复核 Exited/ctx——就绪门通过到回调执行之间的 TOCTOU
+// 窗口里 server 可能已退出（端口归属复核的同一类风险，#120/#131），此时
+// 必须返回错误而不是把死实例注册出去。nil OnReady 也先复核：纯可达性探活
+// 同样要如实报告退出终态。
+func (p *ReadyProbe) callOnReady(ctx context.Context, req ProbeRequest, addr string) (err error) {
+	if err := checkReadySignal(ctx, req.Exited, addr); err != nil {
+		return err
+	}
 	if req.OnReady == nil {
 		return nil
 	}
