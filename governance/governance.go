@@ -13,20 +13,26 @@
 // 配置格式(JSON,Nacos dataId 建议 "{service}.governance"):
 //
 //	{
+//	  "version": 1,
 //	  "retry": { "svc:Method": {"max_attempts": 3, "backoff_ms": 50, "max_backoff_ms": 1000, "jitter_ms": 20} },
 //	  "timeout_ms": { "svc:Method": 200, "svc": 500 },
 //	  "circuit_breaker": { "svc": {"error_rate_threshold": 0.5, "min_requests": 100, "open_ms": 10000} },
 //	  "limiter": { "POST:/order": {"rate": 100, "burst": 200} }
 //	}
 //
+// version 是 schema 版本（F14）：缺省按 1 解释，未知版本拒载；未知字段
+// 同样拒载（DisallowUnknownFields，拼错字段不再静默落零值）。
+//
 // key 匹配约定:精确优先("svc:Method" / "METHOD:path"),其后前缀最长匹配
 // ("svc"),最后全局 ""(可选)。
 package governance
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/oekit/pkg/container"
@@ -34,6 +40,11 @@ import (
 
 // ErrInvalidConfig 是治理模板校验失败的 sentinel(用 errors.Is 判定)。
 var ErrInvalidConfig = errors.New("governance: invalid config")
+
+// configSchemaVersion 是当前支持的治理模板 schema 版本（F14）。模板里的
+// version 缺省（0）按 1 解释；显式声明未知版本直接拒载——新版本可能带来
+// 新字段语义，按旧版本静默解释等于把「不认识」伪装成「没配」。
+const configSchemaVersion = 1
 
 // RetryPolicy 是单个 key 的重试策略。
 type RetryPolicy struct {
@@ -73,6 +84,11 @@ type LimiterPolicy struct {
 // "service:Method"(kitex)或 "METHOD:path"(hertz),省略冒号后缀表示
 // service/path 级默认。
 type Config struct {
+	// Version 是模板 schema 版本（F14）：缺省/0 按当前版本 1 解释，Parse
+	// 会把缺省值补成 1；显式未知版本（>1 或负数）拒载。新增破坏性字段
+	// 语义时递增 configSchemaVersion 并在此说明迁移。
+	Version int `json:"version,omitempty"`
+
 	Retry          map[string]RetryPolicy   `json:"retry,omitempty"`
 	TimeoutMs      map[string]int           `json:"timeout_ms,omitempty"`
 	CircuitBreaker map[string]CBPolicy      `json:"circuit_breaker,omitempty"`
@@ -81,15 +97,39 @@ type Config struct {
 
 // Parse 从 Nacos 配置内容(JSON)解析并校验治理模板。
 //
-// 解析失败的错误链同时挂 ErrInvalidConfig 哨兵与 json.Unmarshal 的原始
-// 错误（双 %w，core#118）——*json.SyntaxError / *json.UnmarshalTypeError
-// 经 errors.As 可辨，UnmarshalTypeError 自带的 Struct/Field 结构化定位
-// 不丢失，配置解析失败可按错误类型分流（语法损坏 vs 字段类型不符）。
-// %v 会把链拍平成纯文本，两类失败不可区分（kitx#70 同款缺陷）。
+// 解析失败的错误链同时挂 ErrInvalidConfig 哨兵与 json 的原始错误（双 %w，
+// core#118）——*json.SyntaxError / *json.UnmarshalTypeError 经 errors.As
+// 可辨，UnmarshalTypeError 自带的 Struct/Field 结构化定位不丢失，配置解析
+// 失败可按错误类型分流（语法损坏 vs 字段类型不符）。%v 会把链拍平成纯
+// 文本，两类失败不可区分（kitx#70 同款缺陷）。
+//
+// F14：解码开启 DisallowUnknownFields——字段拼错（timeoutms/backoffms）不再
+// 静默落零值让治理策略失效；version 缺省补 1，未知版本由 Validate 拒载。
 func Parse(data []byte) (*Config, error) {
 	cfg := &Config{}
-	if err := json.Unmarshal(data, cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(cfg); err != nil {
+		// Decoder 对截断/空输入报 io.EOF / io.ErrUnexpectedEOF，而历史
+		// json.Unmarshal 报 *json.SyntaxError（core#118 钉住的类型分流面）。
+		// 用 Unmarshal 复跑一次取回带 msg 的规范 SyntaxError，错误链的
+		// 可编程判定不退步（仅在 EOF 分支付出这一次解析）。
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			var probe any
+			if uerr := json.Unmarshal(data, &probe); uerr != nil {
+				err = uerr
+			}
+		}
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	// Decoder.Decode 只消费第一个 JSON 值；补一次 EOF 探测，保持历史
+	// json.Unmarshal「整段必须是单一 JSON 值」的严格口径（尾随垃圾拒载）。
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("%w: unexpected trailing data after governance config", ErrInvalidConfig)
+	}
+	if cfg.Version == 0 {
+		cfg.Version = configSchemaVersion
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -99,6 +139,15 @@ func Parse(data []byte) (*Config, error) {
 
 // Validate 校验模板字段语义(非法值直接拒绝,避免坏配置毒化运行时)。
 func (c *Config) Validate() error {
+	// 版本：0（零值/缺省）按当前版本解释，其余未知版本拒载。直接构造
+	// Config{} 调 Validate 的零值语义也走这一支（不要求调用方先补版本）。
+	v := c.Version
+	if v == 0 {
+		v = configSchemaVersion
+	}
+	if v != configSchemaVersion {
+		return fmt.Errorf("%w: unsupported schema version %d (supported: %d)", ErrInvalidConfig, c.Version, configSchemaVersion)
+	}
 	for key, r := range c.Retry {
 		if r.MaxAttempts < 0 || r.MaxAttempts > 10 {
 			return fmt.Errorf("%w: retry[%q].max_attempts=%d out of range [0,10]", ErrInvalidConfig, key, r.MaxAttempts)
@@ -121,6 +170,11 @@ func (c *Config) Validate() error {
 			// 文案与实现同口径（core#143）：校验是闭区间 [0,1]，与 retry 的
 			// "[0,10]" 同格式——写 (0,1) 会诱导运维误以为端点值非法。
 			return fmt.Errorf("%w: circuit_breaker[%q].error_rate_threshold out of range [0,1]", ErrInvalidConfig, key)
+		}
+		if cb.MinRequests < 0 {
+			// F14：负数最小请求数没有语义（统计窗口永远达不到，熔断静默
+			// 失效）；0 合法（由消费方决定策略级默认）。
+			return fmt.Errorf("%w: circuit_breaker[%q].min_requests=%d must be >= 0", ErrInvalidConfig, key, cb.MinRequests)
 		}
 		if cb.OpenMs < 0 {
 			return fmt.Errorf("%w: circuit_breaker[%q].open_ms negative", ErrInvalidConfig, key)
@@ -244,6 +298,7 @@ func deepCopyConfig(cfg *Config) *Config {
 	if cfg == nil {
 		return out
 	}
+	out.Version = cfg.Version
 	if cfg.Retry != nil {
 		out.Retry = make(map[string]RetryPolicy, len(cfg.Retry))
 		for k, v := range cfg.Retry {
