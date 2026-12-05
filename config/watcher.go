@@ -145,7 +145,7 @@ func (w *ConfigWatcher[T]) Get() *T {
 // 取消），失败后由源变更触发的重试重载仍可能把配置补上——但 Start 的返回
 // 值保持首次判定，不因后续重试而变。
 //
-// nil ctx 按 Background 处理（core#159 / core#159 的 OrBackground 全仓口径，
+// nil ctx 按 Background 处理（core#159 的 OrBackground 全仓口径，
 // F11 ①）——真实 source 在 Watch 里读 ctx.Done 决定生命周期，nil 会直接
 // 解引用 panic。
 func (w *ConfigWatcher[T]) Start(ctx context.Context) error {

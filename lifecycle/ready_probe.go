@@ -383,8 +383,8 @@ func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline ti
 // 必须返回错误而不是把死实例注册出去。nil OnReady 也先复核：纯可达性探活
 // 同样要如实报告退出终态。
 func (p *ReadyProbe) callOnReady(ctx context.Context, req ProbeRequest, addr string) (err error) {
-	if err := checkReadySignal(ctx, req.Exited, addr); err != nil {
-		return err
+	if cerr := checkReadySignal(ctx, req.Exited, addr); cerr != nil {
+		return cerr
 	}
 	if req.OnReady == nil {
 		return nil
