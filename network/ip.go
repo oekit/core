@@ -13,35 +13,45 @@ import (
 
 // IsPublicIP 判断 IP 是否是公网（全球可路由单播）IP。
 //
-// 判定统一走 net.IP 的标准方法 + pkg/urlguard 的特殊段清单，不做字符串
-// 前缀匹配：
-//   - 两族通用拒绝：loopback、link-local、组播（IsMulticast 覆盖 IPv4 224/4
-//     与 IPv6 ff00::/8，含链路本地组播）、未指定地址、私网（IsPrivate：10/8、
-//     172.16/12、192.168/16 及 IPv6 ULA fc00::/7）；
+// 判定统一走 isSpecialUseIP（单一判定源，F13）：标准库的 loopback /
+// link-local / 组播 / 未指定 / 私网 + pkg/urlguard.IsBlockedIP 的 IANA
+// 特殊用途段清单（CGNAT 100.64/10、TEST-NET 三段、240/4 保留、IETF 协议
+// 段、基准测试段、IPv6 文档/过渡段等）。「是否公网」与 ServerIP 的内外网
+// 归类（classifyServerIP）、GetLanIPs 的收集面共用同一份判定——同一个
+// 地址不会在 IsPublicIP 里「非公网」、在 ServerIP 里又是「外网」。
+//
+// 其余 IPv4 与 **IPv6 全球单播地址**（如 2606:4700::1）返回 true——
+// 此前实现所有 IPv6 一律 false（core#53）。
+func IsPublicIP(ip net.IP) bool {
+	return !isSpecialUseIP(ip)
+}
+
+// isSpecialUseIP 判断 ip 是否属于**非全球可路由**的特殊用途地址：私网、
+// loopback、link-local、组播、未指定、CGNAT、TEST-NET、240/4 保留与
+// IETF 协议指定段等。判定单源（F13）：
+//   - 标准库方法覆盖 loopback / link-local / 组播 / 未指定 / 私网
+//     （IsPrivate：10/8、172.16/12、192.168/16 及 IPv6 ULA fc00::/7）；
 //   - **特殊用途段判定单源在 pkg/urlguard.IsBlockedIP**（core#132 治本）：
 //     IANA 特殊段知识（IPv4 的 0.0.0.0/8、CGNAT 100.64/10、192.0.0.0/24、
-//     基准测试 198.18/15、TEST-NET 三段、保留段 240/4；IPv6 的 IPv4-compatible
-//     ::/96、NAT64 64:ff9b::/96 与 64:ff9b:1::/48、discard-only 100::/64、
-//     dummy 100:0:0:1::/64、Teredo、benchmarking、ORCHID/ORCHIDv2、文档段
-//     2001:db8::/32 与 3fff::/20、6to4 2002::/16、SRv6 5f00::/16、site-local
-//     fec0::/10）此前在本包以「ipv6SpecialCIDRs 列表 + IPv4 字节级 switch」
-//     形态自持一份、与 urlguard 的 blockedCIDRs 靠注释手工对账（#297 加段
-//     就是三处联动），现删除本地清单改引 urlguard——出站目标判定（urlguard）
-//     拒的段，「是否公网」判定同样拒，加段只改 pkg 一处；
-//   - 其余 IPv4 与 **IPv6 全球单播地址**（如 2606:4700::1）返回 true——
-//     此前实现所有 IPv6 一律 false（core#53）。
-func IsPublicIP(ip net.IP) bool {
+//     基准测试 198.18/15、TEST-NET 三段、保留段 240/4；IPv6 的
+//     IPv4-compatible ::/96、NAT64 64:ff9b::/96 与 64:ff9b:1::/48、discard-only
+//     100::/64、dummy 100:0:0:1::/64、Teredo、benchmarking、ORCHID/ORCHIDv2、
+//     文档段 2001:db8::/32 与 3fff::/20、6to4 2002::/16、SRv6 5f00::/16、
+//     site-local fec0::/10）全在 urlguard 的缺省阻断清单里，本包不再自持
+//     清单、不靠注释手工对账（#297 加段就是三处联动）；
+//   - nil 视为特殊（不是地址，不能作为公网/外网上报）。
+func isSpecialUseIP(ip net.IP) bool {
 	if ip == nil {
-		return false
+		return true
 	}
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() ||
 		ip.IsUnspecified() || ip.IsPrivate() {
-		return false
+		return true
 	}
 	// net.IP 标准方法未覆盖的特殊段（core#98 的 0.0.0.0/8、fec0::/10，
 	// core#73 的 ::/96 等）全在 urlguard 的缺省阻断清单里；v4-mapped 写法
 	// （::ffff:127.0.0.1）由 stdlib 方法与 urlguard 的 To4 归一化同判。
-	return !urlguard.IsBlockedIP(ip)
+	return urlguard.IsBlockedIP(ip)
 }
 
 // IsIPv4 判断是否是 IPv4 地址。
@@ -74,17 +84,25 @@ func GetLanIPs() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return lanIPs(ips), nil
+}
+
+// lanIPs 是 GetLanIPs 的纯函数核心（便于注入地址列表测试）：筛选非公网
+// IPv4，排除 loopback / link-local（它们不可被其他节点拨号）。「非公网」
+// 与 IsPublicIP / classifyServerIP 共用 isSpecialUseIP（F13 单源）——
+// CGNAT/TEST-NET/240/4 等特殊段的归类三处不再各判各的。
+func lanIPs(ips []net.IP) []string {
 	var out []string
 	for _, ip := range ips {
 		if !ip.IsLoopback() &&
 			!ip.IsLinkLocalMulticast() &&
 			!ip.IsLinkLocalUnicast() &&
 			IsIPv4(ip) &&
-			!IsPublicIP(ip) {
+			isSpecialUseIP(ip) {
 			out = append(out, ip.String())
 		}
 	}
-	return out, nil
+	return out
 }
 
 // HostName 返回主机名。
@@ -111,10 +129,11 @@ func ServerIPString() string {
 // ServerIP 返回服务器的外网 IP 和内网 IP。
 //
 // 内外网判定不再做字符串前缀匹配——旧实现把 172.16/12 私网判成外网
-// （纯内网部署下注册中心拿到的地址是错的），又把全部 192.x.x.x 判成内网
-// （TEST-NET 等公网段遭殃），`127.` 分支更是 loopback 过滤后的死代码
-// （core#54）。现统一走 net.IP 标准方法（见 classifyServerIP），
-// IPv4 与 IPv6 同一条判定线。
+// （纯内网部署下注册中心拿到的地址是错的），又把全部 192.x.x.x 判成内网，
+// `127.` 分支更是 loopback 过滤后的死代码（core#54）。现统一走
+// net.IP 标准方法 + isSpecialUseIP（见 classifyServerIP），IPv4 与 IPv6
+// 同一条判定线；F13 起 CGNAT/TEST-NET/240/4 等非公网特殊段不再被当外网
+// 上报（此前把 192.0.2.1 钉成 external，与 IsPublicIP 结论相反）。
 func ServerIP() (externalIP, internalIP string) {
 	ips, err := collectInterfaceIPs()
 	if err != nil {
@@ -128,19 +147,24 @@ func ServerIP() (externalIP, internalIP string) {
 // 便于脱离真实网卡测试。
 //
 // 内网 = net.IP.IsPrivate（10/8、172.16/12、192.168/16 及 IPv6 ULA fc00::/7）；
-// 其余可路由单播 = 外网。loopback、link-local、组播与未指定地址不参与归类：
-// 它们既不该被上报为外网，也不该算内网。
+// 外网 = **非特殊用途**的可路由单播（isSpecialUseIP 取反，F13）；其余特殊段
+// （CGNAT、TEST-NET、240/4、IETF 保留、loopback、link-local、组播、未指定）
+// 不参与归类——它们既不是公网外网，也不该冒充内网。F13 前这里的「外网」
+// 只排私网，把 100.64/10、192.0.2/24 等判成外网，与同包 IsPublicIP 的
+// 结论相反（注册中心会拿到不可路由的地址）。
 func classifyServerIP(ips []net.IP) (externalIP, internalIP string) {
 	for _, ip := range ips {
-		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
-			ip.IsMulticast() || ip.IsUnspecified() {
+		if ip == nil {
 			continue
 		}
 		if ip.IsPrivate() {
 			internalIP = ip.String()
-		} else {
-			externalIP = ip.String()
+			continue
 		}
+		if isSpecialUseIP(ip) {
+			continue
+		}
+		externalIP = ip.String()
 	}
 	return externalIP, internalIP
 }

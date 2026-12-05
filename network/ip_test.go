@@ -271,7 +271,10 @@ func TestClassifyServerIP(t *testing.T) {
 		{"172.31/12 upper edge", []net.IP{net.ParseIP("172.31.255.1")}, "", "172.31.255.1"},
 		{"mixed external and internal", []net.IP{net.ParseIP("8.8.8.8"), net.ParseIP("10.0.0.1")}, "8.8.8.8", "10.0.0.1"},
 		{"192.168/16 internal", []net.IP{net.ParseIP("192.168.1.1")}, "", "192.168.1.1"},
-		{"192.0.2/24 public-range external", []net.IP{net.ParseIP("192.0.2.1")}, "192.0.2.1", ""},
+		// F13 审计裁决的断言修正：192.0.2/24 是 TEST-NET-1（文档保留段），
+		// IsPublicIP 判非公网——旧断言把它钉成 external，正是「ServerIP 外网
+		// 与 IsPublicIP 口径相反」的缺陷现场。特殊段不参与内外网归类。
+		{"192.0.2/24 TEST-NET skipped (not public)", []net.IP{net.ParseIP("192.0.2.1")}, "", ""},
 		{"loopback skipped", []net.IP{net.ParseIP("127.0.0.1")}, "", ""},
 		{"link local skipped", []net.IP{net.ParseIP("169.254.1.1")}, "", ""},
 		{"ipv6 ula internal", []net.IP{net.ParseIP("fd00::1")}, "", "fd00::1"},
