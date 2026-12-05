@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"log/slog"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,26 @@ func (panicHandler) Handle(context.Context, slog.Record) error {
 }
 func (panicHandler) WithAttrs([]slog.Attr) slog.Handler { return panicHandler{} }
 func (panicHandler) WithGroup(string) slog.Handler      { return panicHandler{} }
+
+// setDefaultSlogT 把进程级默认 slog logger 换成 l，测试结束**完整**还原
+// 全局日志状态。只调 slog.SetDefault(prev) 不够：prev 的 handler 是内置
+// defaultHandler 时，SetDefault 不会重置标准库 log 的输出（Go 源码明示
+// SetDefault(Default()) 走该分支，避免 log 默认锁重入），log 仍指向
+// handlerWriter{旧的故障 handler}——后续同包用例经 slog.Default() 留痕时
+// 会落进 panicHandler 直接炸穿测试（-count>1 跨轮复现）。故连
+// log.Writer / log.Flags 一并快照还原。
+func setDefaultSlogT(t *testing.T, l *slog.Logger) {
+	t.Helper()
+	prevLogger := slog.Default()
+	prevWriter := log.Writer()
+	prevFlags := log.Flags()
+	slog.SetDefault(l)
+	t.Cleanup(func() {
+		slog.SetDefault(prevLogger)
+		log.SetOutput(prevWriter)
+		log.SetFlags(prevFlags)
+	})
+}
 
 // TestDeliver_LoggerPanicContained 单元面：回调 panic + logger 在收编出口内
 // 再 panic 的双重故障下，deliver 必须正常返回（未防护时这里的第二个 panic
@@ -94,9 +115,7 @@ func (panickingSource) Watch(context.Context, func()) {
 // 也换成故障 handler 后，子源 panic + 留痕 panic 的双重故障被兜住——
 // 其余子源的扇入继续工作。未防护时本用例直接炸穿测试进程。
 func TestOverlaySource_ChildPanicWithPanickingLogger_Continues(t *testing.T) {
-	orig := slog.Default()
-	slog.SetDefault(slog.New(panicHandler{}))
-	t.Cleanup(func() { slog.SetDefault(orig) })
+	setDefaultSlogT(t, slog.New(panicHandler{}))
 
 	childA := panickingSource{}                   // Watch 必 panic：触发收编出口
 	childB := newMockSource([]byte(`{"port":1}`)) // 正常子源：扇入必须不受牵连

@@ -2,7 +2,6 @@ package config
 
 import (
 	"context"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -47,11 +46,11 @@ func testOverlayWatchPanicIsolated(t *testing.T, consumerPanic bool) {
 	t.Helper()
 
 	// OverlaySource 的 panic 上报走 slog.Default()（与 chain/timeout.go 的
-	// 缺省出口同形态）：测试里替换默认 logger 收集痕迹，跑完恢复。
-	prev := slog.Default()
+	// 缺省出口同形态）：测试里替换默认 logger 收集痕迹，跑完连同标准库 log
+	// 输出一并还原（只还原 slog 默认会残留 log.SetOutput 重定向，见
+	// setDefaultSlogT）。
 	logger, h := newCaptureLogger()
-	slog.SetDefault(logger)
-	defer slog.SetDefault(prev)
+	setDefaultSlogT(t, logger)
 
 	want := "consumer callback exploded"
 	if !consumerPanic {
