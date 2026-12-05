@@ -53,10 +53,12 @@ func newCaptureLogger() (*slog.Logger, *captureHandler) {
 }
 
 // errSource is a ConfigSource whose Read always fails.
+// Watch 遵守 core#144 非阻塞契约（F11 起 Start 先订阅后读：阻塞式实现会让
+// 「首读必失败」的错误路径永远返回不了——契约本就声明阻塞非法）。
 type errSource struct{}
 
-func (errSource) Read() ([]byte, error)                      { return nil, errors.New("read failed") }
-func (errSource) Watch(ctx context.Context, onChange func()) { <-ctx.Done() }
+func (errSource) Read() ([]byte, error)         { return nil, errors.New("read failed") }
+func (errSource) Watch(context.Context, func()) {}
 
 func TestConfigWatcher_SetLogger(t *testing.T) {
 	source := newMockSource([]byte(`{"port":1}`))
@@ -164,11 +166,12 @@ func (w *watchErrorSource) Read() ([]byte, error) {
 	return nil, errors.New("read failed after init")
 }
 
-func (w *watchErrorSource) Watch(ctx context.Context, onChange func()) {
+func (w *watchErrorSource) Watch(_ context.Context, onChange func()) {
 	// Fire onChange after a short delay so initial load can complete first.
+	// 遵守 core#144 非阻塞契约（F11 起 Start 先订阅后读）：监听在自起
+	// goroutine 内进行，Watch 本身立即返回。
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		onChange()
 	}()
-	<-ctx.Done()
 }

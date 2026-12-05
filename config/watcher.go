@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/oekit/core/internal/logkey"
+	"github.com/oekit/pkg/contextx"
 	pkgerrors "github.com/oekit/pkg/errors"
 )
 
@@ -51,6 +52,13 @@ type ConfigWatcher[T any] struct {
 	readSeq    atomic.Int64
 	appliedSeq int64 // dispatchMu 保护：已应用的最大代号
 	loggerV    atomic.Pointer[slog.Logger]
+
+	// startMu 串行化 Start（F11 ③ 幂等）：started 置位后重复 Start 不再
+	// 调 ConfigSource.Watch（双订阅会让同一变更触发两次重载），直接返回
+	// 首次结果（成功 nil / 失败时同一错误）。运行期 Reload 不取此锁。
+	startMu  sync.Mutex
+	started  bool
+	startErr error
 
 	// 回调投递队列（core#137）：入队在 dispatchMu 内（入队序 = Swap 序 ⇒
 	// 投递保序），执行在单独的 dispatch goroutine（pendingOnce 惰性启动，
@@ -107,31 +115,64 @@ func (w *ConfigWatcher[T]) Get() *T {
 	return w.current.Load()
 }
 
-// Start 启动配置监听。
-// 会先执行一次初始加载，然后监听配置变化。
+// Start 启动配置监听：**先订阅后读首快照**（F11 ④），随后监听配置变化。
 //
 // 初始加载**不触发 OnChange 回调**（core#138 钉死契约）：回调只在第二次
 // 及以后的重载投递（且 old/new 两值齐备——首载没有 old 可交）。要拿到
 // 初始配置，在 Start 返回后直接 Get()；组合 config.Snapshot 时请手动
 // 补一次首载发布（见 Snapshot 包文档「与 ConfigWatcher 的分工」示例）。
 //
-// 随后对 ConfigSource.Watch 的调用依赖其**非阻塞**契约（见 ConfigSource
-// 接口文档，core#144）：Watch 在自起 goroutine 内监听、立即返回，本方法
-// 因此同步返回 nil——不会等待任何监听结束。
+// # 变更可见性契约（F11 ④）
+//
+//   - **注册（Watch 返回）之后的变更不丢**：订阅先于首读建立，注册后到达的
+//     变更一定会触发重载；
+//   - **注册之前的变更由首读快照覆盖**：Start 返回时 Get() 是首读那一刻的
+//     源内容（源接口没有「原子读+订阅」时，这是能做到的最强保证）；
+//   - 首读与订阅之间到达的变更由 Watch 回调兜住，但回调**门控到首载完成
+//     之后**才执行（见下），因此回调读到的必然不早于首快照——不会出现
+//     「回调先应用新值、首读的旧快照随后按 readSeq 把新值反盖回去」的丢
+//     变更交错。这是 configSource 接口无法原子订阅时在 watcher 层能闭合的
+//     窗口；真正原子的「读当前值+注册」需要源实现提供（接口演进方向）。
+//
+// 订阅委托 ConfigSource.Watch 的**非阻塞**契约（见 ConfigSource 接口文档，
+// core#144）：Watch 在自起 goroutine 内监听、立即返回，本方法因此同步返回
+// ——不会等待任何监听结束。
+//
+// # 幂等（F11 ③）
+//
+// 重复调用不重复订阅：started 置位后直接返回首次结果（成功 nil；失败时
+// 同一错误）。首启失败也会留下已建立的订阅（Watch 无注销口，只能靠 ctx
+// 取消），失败后由源变更触发的重试重载仍可能把配置补上——但 Start 的返回
+// 值保持首次判定，不因后续重试而变。
+//
+// nil ctx 按 Background 处理（core#159 / core#159 的 OrBackground 全仓口径，
+// F11 ①）——真实 source 在 Watch 里读 ctx.Done 决定生命周期，nil 会直接
+// 解引用 panic。
 func (w *ConfigWatcher[T]) Start(ctx context.Context) error {
-	// 初始加载
-	if err := w.Reload(); err != nil {
-		return err
-	}
+	ctx = contextx.OrBackground(ctx)
 
-	// 监听变化
+	w.startMu.Lock()
+	defer w.startMu.Unlock()
+	if w.started {
+		return w.startErr
+	}
+	w.started = true
+
+	// 先订阅：Watch 返回后到达的变更必有回调。回调在首载完成前阻塞
+	// （ready 门控），保证「回调读到的内容不早于首快照应用」。
+	ready := make(chan struct{})
 	w.source.Watch(ctx, func() {
+		<-ready
 		if err := w.Reload(); err != nil {
 			w.logger().Error("config reload failed", logkey.Err, err)
 		}
 	})
 
-	return nil
+	// 再读首快照。
+	err := w.Reload()
+	close(ready)
+	w.startErr = err
+	return err
 }
 
 // OnChange 注册配置变更回调。
@@ -181,6 +222,12 @@ func (w *ConfigWatcher[T]) Reload() error {
 	newCfg, err := w.parser(data)
 	if err != nil {
 		return err
+	}
+	if newCfg == nil {
+		// F11 ②：parser 返回 (nil, nil) 是**坏配置**而不是「空配置」——
+		// 发布 nil 会让 Get() 的消费方 nil 解引用，Start 却报成功。与
+		// OverlaySource/governance 的 fail-closed 口径对齐：拒载。
+		return pkgerrors.New("config watcher: parser returned nil config without error; refusing to publish (fail-closed)")
 	}
 
 	w.dispatchMu.Lock()
