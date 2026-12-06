@@ -53,6 +53,8 @@
 //
 // Keys() 返回 hertz 规范化后的 canonical 键（排序去重），消费方应以大小写
 // 不敏感方式回读（Get/Values 已 EqualFold），不要拿 Keys() 的键做原文匹配。
+//
+// 生命周期: Stable
 package hertzbridge
 
 import (

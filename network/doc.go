@@ -4,4 +4,6 @@
 // 基础工具，供 registry、nns 等模块在解析注册地址时复用；HTTP 客户端
 // （httpx）、WebSocket（wsutil）、消息队列（nats/mq）等网络客户端见
 // github.com/oekit/network。
+//
+// 生命周期: Stable
 package network

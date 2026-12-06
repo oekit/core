@@ -5,6 +5,8 @@
 // hertz、kitex、nns-endpoint 各形态间经桥接复用。
 //
 // 本包为框架无关的底层契约包：只依赖标准库，不得 import 任何框架或 oekit 模块。
+//
+// 生命周期: Stable
 package chain
 
 import "context"
