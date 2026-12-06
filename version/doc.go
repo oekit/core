@@ -33,4 +33,6 @@
 //   - BuildBranch: Git 分支名
 //   - BuildTime: 编译时间
 //   - StartTime: 进程启动时间
+//
+// 生命周期: Stable
 package version

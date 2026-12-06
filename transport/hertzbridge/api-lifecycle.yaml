@@ -1,0 +1,27 @@
+# transport/hertzbridge API 生命周期清单（嵌套模块，独立成册）
+#
+# 本文件只登记 module github.com/oekit/core/transport/hertzbridge 自己的包。
+# 根模块 core 的 api-lifecycle.yaml **不得**登记本包：本目录自带 go.mod，
+# 是独立模块（独立 module 路径、独立 tag 线 transport/hertzbridge/vX.Y.Z、
+# 独立发版节奏），Go 的嵌套模块规则决定了父模块 import 图里到不了它。
+#
+# 双面设计与根模块同源（pkg / logx / metrics 口径）：清单是声明面，包注释的
+# 「// 生命周期: <级别>」标记是可执行面，matrix-tools 的门禁双向核对
+# 「清单 ↔ 包注释标记 ↔ 生产包集合」三处一致。
+#
+# 字段口径：
+#   - pkg：包路径（相对本模块根；本模块根包写作 "."）。
+#   - level：三档级别之一，必须与 package doc 标记一致。
+#   - since：**当前级别**的承诺自哪一版起生效（本模块按自己的版本线记）。
+#   - reason：定级理由，每条必填。
+
+version: 1
+
+packages:
+  - pkg: .
+    level: Stable
+    since: v0.1.1
+    reason: hertz RequestContext/RequestHeader/ResponseHeader → core/transport 的协议无关适配单源（NewServerTransport/NewServerContext/NewRequestHeader/NewReplyHeader，Get/Values/Del 按 EqualFold 大小写不敏感且不依赖 hertz 键规范化开关）。实测消费方 2 个仓 2 处 import（hertz/transportx、middleware/transporter）——两仓的旧同构副本已删除、改引本模块单源。本模块 tag 线 v0.1.0（2026-11-29 拆分首发）→ v0.1.1（修 require core 地板，消除 ambiguous import）；v0.1.1 是首个可直接 go get 的可用版，此后导出面零变更。适配契约（Get=首值、Values=全部、Keys 规范化排序、合成视图披露）已在两套宿主跑通，故定 Stable。
+
+# 本模块无 Deprecated 包，也无已标 // Deprecated: 的导出符号——symbols 段留空。
+symbols:

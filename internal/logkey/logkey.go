@@ -7,6 +7,8 @@
 // network/ip.go、lifecycle/manager.go）的引用面不变，「错误字段一律引
 // logkey.Err、禁止手写字面量」的仓规不变（core#149：字段名分裂是检索
 // 口径事故的来源），只是值的唯一事实源改为 logx。
+//
+// 生命周期: Experimental
 package logkey
 
 import "github.com/oekit/logx"

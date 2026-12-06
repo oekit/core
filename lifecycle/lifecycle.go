@@ -12,6 +12,8 @@
 // 探活骨架下沉，oekit/core#208）：RunServer「探活与 server 启动并发 + 探活
 // 失败触发优雅关机 + 正常关停打断探活」的单源机制件，hertz/kitex 侧消费方
 // 联动 PR 跟进迁移。
+//
+// 生命周期: Stable
 package lifecycle
 
 import (

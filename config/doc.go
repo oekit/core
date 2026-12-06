@@ -181,4 +181,6 @@
 //
 // 配置文件路径：etc/config-{env}.yaml
 // env 由启动参数或环境变量决定，如 dev、prod。
+//
+// 生命周期: Stable
 package config

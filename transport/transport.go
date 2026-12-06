@@ -6,6 +6,8 @@
 // 将自己的请求上下文适配为 Transporter 并注入。
 //
 // 本包为框架无关的底层契约包：只依赖标准库，不得 import 任何框架或 oekit 模块。
+//
+// 生命周期: Stable
 package transport
 
 import "context"

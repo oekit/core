@@ -25,6 +25,8 @@
 //
 // key 匹配约定:精确优先("svc:Method" / "METHOD:path"),其后前缀最长匹配
 // ("svc"),最后全局 ""(可选)。
+//
+// 生命周期: Stable
 package governance
 
 import (
