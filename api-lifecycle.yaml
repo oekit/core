@@ -63,8 +63,8 @@ packages:
     reason: transport 无关中间件链原语（Handler/Middleware/Chain/Finalize/Recovery/Timeout + PanicError），自 v0.7.0 随 go-kratos 对齐立包。实测消费方 3 个仓 11 处 import（middleware 7、hertz 2、kitex 2）——middleware 根包与 chainmw 内核、hertz/kitex 两侧 chainmw 都单源消费本包。历史变更均为修复或 additive：v0.12.1 下游 panic 收编、v0.14.1 Timeout(0) 定义为显式无超时（向文档语义收敛）、v0.16.0 PanicError.Unwrap additive、v0.19.0 迟到 panic 上报补 errors.As（CHANGELOG 记为 fix，无导出签名变化）。判据面自 v0.7.0 未变。
   - pkg: config
     level: Stable
-    since: v0.4.0
-    reason: YAML 配置加载 + struct tag 增强 + 反射合并 + Snapshot 热更快照，自 registry 迁入后自 v0.4.0 起发布。实测消费方 2 个仓 4 处 import（registry/nacos 2、kitex-examples 2）——registry 的配置源与加载器直接以本包为契约。历史 breaking 已公告并完成迁移：v0.6.0 ConfigWatcher 日志接口改 *slog.Logger、v0.9.2 移除依赖进程环境的 env 拼写冒烟检查、v0.15.0 错误文案口径统一与 isZeroValue 语义对齐 stdlib；此后 v0.16.0→v0.22.0 共 7 个 minor 全部为修复或 additive（v0.21.0 公开 API 零变化），判据面已定型。
+    since: v0.16.0
+    reason: YAML 配置加载 + struct tag 增强 + 反射合并 + Snapshot 热更快照，自 registry 迁入后自 v0.4.0 起发布。实测消费方 2 个仓 4 处 import（registry/nacos 2、kitex-examples 2）——registry 的配置源与加载器直接以本包为契约。历史 breaking 已公告并完成迁移：v0.6.0 ConfigWatcher 日志接口改 *slog.Logger、v0.9.2 移除依赖进程环境的 env 拼写冒烟检查、v0.15.0 错误文案口径统一与 isZeroValue 语义对齐 stdlib；此后 v0.16.0→v0.22.0 共 7 个 minor 全部为修复或 additive（v0.21.0 公开 API 零变化），判据面已定型，承诺自最后 breaking v0.15.0 的下一发布版 v0.16.0 起算。
   - pkg: governance
     level: Stable
     since: v0.1.0
