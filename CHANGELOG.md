@@ -1,3 +1,11 @@
+## [v0.23.0] — 2026-12-08
+
+- fix(chain): panic 上报钩子补时间预算（panic 隔离 + 时间上界 + 脱离取消的 ctx），慢 reporter 不再拖死请求路径；导出 RunReporter/ReporterOutcome 供跨仓复用（#311）
+- fix(config): ConfigWatcher 补背压（pending 队列上限 + 尾部合并）与生命周期出口 Close(ctx)（#312）
+- docs(api-lifecycle): config 的 since 对齐承诺起点口径（最后 breaking 的下一发布版）（#310）
+
+关联问题单：core#311、core#312、core#310。
+
 ## [v0.22.0] — 2026-12-05
 
 - fix: R6 深度审计修复——F2 关停日志 panic 隔离（safeLog + Errors 合成错误，宿主 sink panic 不再中断关停）；F3 ${VAR} 空值/null/~/换行/前导空白/前导 tag 与块标量 fail-closed 拒载（不静默损坏）；F7 ReadyProbe 三处非阻塞 Exited 复核（杜绝死实例注册 TOCTOU）；F8 整数/uint64/Duration range 校验按位宽精确比较（不经 float64）；F11 ConfigWatcher Start(nil) 归一/幂等/先订阅后读+首载门控/拒 nil 解析；F13 ServerIP 与 IsPublicIP 特殊段口径统一（抽 isSpecialUseIP 单源）；F14 governance 严格解码（未知字段/负 MinRequests/schema version）。
