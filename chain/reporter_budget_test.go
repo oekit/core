@@ -248,19 +248,44 @@ func TestTimeout_LatePanicReporter_SlowDoesNotBlock(t *testing.T) {
 }
 
 // TestRunReporter_Contract 直接钉住导出原语的契约（core#311）：
-// nil 钩子视为完成；超预算返回 false；panic 隔离不逃逸。
+// nil 钩子视为完成；超预算返回 false；panic 隔离不逃逸且载荷回传。
 func TestRunReporter_Contract(t *testing.T) {
-	if !chain.RunReporter(nil, time.Millisecond) {
-		t.Fatal("nil 钩子应视为完成（返回 true）")
+	if completed, out := chain.RunReporter(nil, time.Millisecond); !completed || out.Panicked {
+		t.Fatalf("nil 钩子应视为完成（completed=true, 未 panic），实得 completed=%v panicked=%v", completed, out.Panicked)
 	}
-	if !chain.RunReporter(func() {}, time.Second) {
+	if completed, _ := chain.RunReporter(func() {}, time.Second); !completed {
 		t.Fatal("快钩子应在预算内完成（返回 true）")
 	}
-	if chain.RunReporter(func() { time.Sleep(500 * time.Millisecond) }, 20*time.Millisecond) {
+	if completed, _ := chain.RunReporter(func() { time.Sleep(500 * time.Millisecond) }, 20*time.Millisecond); completed {
 		t.Fatal("超预算钩子应返回 false")
 	}
-	// panic 隔离：钩子自身 panic 不得逃逸（否则打死调用方 goroutine）。
-	if !chain.RunReporter(func() { panic("reporter-boom") }, time.Second) {
+	// panic 隔离：钩子自身 panic 不得逃逸（否则打死调用方 goroutine），
+	// 且载荷必须回传（有日志面的消费方据此记 reporter_panic）。
+	completed, out := chain.RunReporter(func() { panic("reporter-boom") }, time.Second)
+	if !completed {
 		t.Fatal("panic 钩子仍算完成（隔离后本次上报丢弃）")
+	}
+	if !out.Panicked {
+		t.Fatal("panic 钩子的结果载荷必须标记 Panicked（供日志面记 reporter_panic）")
+	}
+	if out.Value != "reporter-boom" {
+		t.Fatalf("panic 载荷应原样回传，实得 %v", out.Value)
+	}
+}
+
+// TestRunReporter_ZeroBudgetWaitsForCompletion 钉住「0 = 显式无预算」：
+// 等钩子自然返回（与本原语引入前逐字一致），与 Timeout(0)「显式无超时」
+// 口径同构。
+func TestRunReporter_ZeroBudgetWaitsForCompletion(t *testing.T) {
+	var done atomic.Bool
+	completed, _ := chain.RunReporter(func() {
+		time.Sleep(120 * time.Millisecond)
+		done.Store(true)
+	}, 0)
+	if !completed {
+		t.Fatal("budget=0 必须等钩子自然返回（显式无预算）")
+	}
+	if !done.Load() {
+		t.Fatal("budget=0 时钩子必须在返回前跑完")
 	}
 }

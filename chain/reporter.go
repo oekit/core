@@ -8,14 +8,35 @@ import (
 
 // DefaultReporterTimeout 是 panic 上报钩子的默认时间预算（core#311）。
 //
-// 取 2s 的理由：本仓对「探测/兜底类默认值 ≤10s」有全仓纪律（AGENTS.md
+// 取 1s 的理由：本仓对「探测/兜底类默认值 ≤10s」有全仓纪律（AGENTS.md
 // 「超时默认值」），而上报钩子属于探测/兜底类——它的作用是让 panic 可观测，
-// 不是参与请求时序。2s 足以覆盖一次正常的 Sentry/Datadog 导出，又能让
-// 「上报后端挂起」不至于把 500 响应一起拖死。
-const DefaultReporterTimeout = 2 * time.Second
+// 不是参与请求时序。1s 已是正常 Sentry/Datadog 导出（毫秒级）的三个数量级
+// 余量，又能让「上报后端挂起」不至于把 500 响应一起拖死。
+//
+// ⚠️ 与 middleware/chainmw 的缺省预算**同值**（middleware#406）：链路双端
+// 复用同一形态，两仓口径不得分叉（core#311 与 middleware/chainmw#406 是同一
+// 缺陷类）。
+const DefaultReporterTimeout = time.Second
+
+// ReporterOutcome 是一次上报尝试的结果载荷（core#311）。
+//
+// 上报钩子自身 panic 是**可观测事件**（不是静默失败）：hook 是第三方监控
+// SDK 的代码，恰是最可能 panic 的地方。core 本包是零依赖契约包、没有日志
+// 后端可写（panic 被静默丢弃），而 middleware/chainmw 有 logx、要把这次
+// panic 记进日志 ⇒ panic 载荷必须**回传给调用方**，由调用方按自己的日志面
+// 处置。
+//
+// 本类型即为此而存在：让「panic 隔离 + 时间上界」这条契约在 org 内只有
+// 一份实现，两端只是日志面不同。
+type ReporterOutcome struct {
+	// Panicked 表示上报钩子自身 panic（已被隔离，原始 panic 未逃逸）。
+	Panicked bool
+	// Value 是 panic 的原始值（Panicked 为 true 时有效）。
+	Value any
+}
 
 // RunReporter 在**panic 隔离 + 时间预算**下执行上报钩子，返回是否在预算内
-// 完成（core#311）。
+// 完成与本次尝试的结果载荷（core#311）。
 //
 // 解决的问题：上报钩子此前与请求 goroutine 同步内联执行（Recovery 的 defer
 // 内、Timeout 的 select 分支内），只有 panic 隔离、**没有时间上界**——
@@ -25,40 +46,52 @@ const DefaultReporterTimeout = 2 * time.Second
 // 上报后端抖动）里 reporter 从观测面劣化为新的故障放大器，还占着 worker。
 //
 // 语义：
-//   - report 为 nil：直接返回 true（无钩子可跑，视为完成）；
+//   - report 为 nil：直接返回 (true, 零值)（无钩子可跑，视为完成）；
 //   - budget > 0：钩子在独立 goroutine 中执行，最多等待 budget；超时则
-//     **放弃等待**并返回 false（钩子 goroutine 继续跑到自然结束——Go 无法
-//     强杀 goroutine，但等待方不再被它拖住）；
-//   - budget <= 0：**显式无预算**，等钩子自然返回（与本函数引入前的既有
+//     **放弃等待**并返回 (false, 零值)——钩子 goroutine 继续跑到自然结束
+//     （Go 无法强杀 goroutine），但等待方不再被它拖住；
+//   - budget == 0：**显式无预算**，等钩子自然返回（与本函数引入前的既有
 //     行为逐字一致，供需要「上报必须完成」的调用方显式选择；与同包
-//     Timeout(0)「显式无超时」口径同构）。
+//     Timeout(0)「显式无超时」口径同构）；
+//   - budget < 0：非法（由构造期的 Option 校验拦下，见
+//     WithPanicReporterTimeout）。
 //
-// panic 隔离由 reportIsolated 单源承担（core#135）：钩子自身 panic 被吞掉、
-// 本次上报丢弃，不影响原始 panic 的错误返回。
+// 钩子自身 panic 被隔离（不逃逸、不打死进程），载荷经 ReporterOutcome 回传
+// 交给调用方按自己的日志面处置。
 //
 // 为什么本包用裸 goroutine 而非 concurrency/async：core/chain 是零依赖的
 // 框架无关契约包（只依赖标准库），不能引 concurrency；该 goroutine 自带
-// recover（reportIsolated），与同包 Timeout 的下游 goroutine 同一形态。
-func RunReporter(report func(), budget time.Duration) bool {
+// recover，与同包 Timeout 的下游 goroutine 同一形态。
+func RunReporter(report func(), budget time.Duration) (completed bool, out ReporterOutcome) {
 	if report == nil {
-		return true
+		return true, ReporterOutcome{}
 	}
-	done := make(chan struct{})
+	ch := make(chan ReporterOutcome, 1)
 	go func() {
-		defer close(done)
-		reportIsolated(report)
+		o := ReporterOutcome{}
+		defer func() {
+			if rp := recover(); rp != nil {
+				o.Panicked = true
+				o.Value = rp
+			}
+			// 缓冲 channel：调用方超时放弃后本发送不阻塞（钩子仍在后台跑完）。
+			ch <- o
+		}()
+		report()
 	}()
 	if budget <= 0 {
-		<-done
-		return true
+		// budget == 0 是「显式无预算」（等钩子自然返回）；budget < 0 在
+		// 构造期已被 Option 校验拦下（这里只是兜底不 panic）。
+		o := <-ch
+		return true, o
 	}
 	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	select {
-	case <-done:
-		return true
+	case o := <-ch:
+		return true, o
 	case <-timer.C:
-		return false
+		return false, ReporterOutcome{}
 	}
 }
 
@@ -78,19 +111,22 @@ func detachedReporterCtx(ctx context.Context) context.Context {
 	return context.WithoutCancel(ctx)
 }
 
-// runReporter 在 panic 隔离 + 时间预算下调用上报钩子，并在超预算时留痕
+// runReporter 是本包 Recovery / Timeout 两条上报路径的**单源调用面**
 // （core#311）。
 //
-// 这是本包 Recovery / Timeout 两条上报路径的**单源调用面**：两侧都经它
-// 出口 ⇒ 「panic 隔离 + 时间上界 + 脱离取消的 ctx」三条契约不会在两个
-// 包之间分叉（core#311 与 middleware/chainmw#406 是同一缺陷类）。
+// 两侧都经它出口 ⇒「panic 隔离 + 时间上界 + 脱离取消的 ctx」三条契约不会
+// 在两个包之间分叉（core#311 与 middleware/chainmw#406 是同一缺陷类）。
 //
 // component 只用于留痕时的日志字段（"chain.recovery" / "chain.timeout"）。
+//
+// 钩子自身 panic 的处置：本包是零依赖契约包、没有日志后端 ⇒ 按既有口径
+// 静默丢弃（见 reportIsolated 的说明）；有日志面的消费方（middleware/chainmw）
+// 直接用 RunReporter 取 ReporterOutcome 自己记。
 func runReporter(ctx context.Context, component string, budget time.Duration, report func(context.Context)) {
 	if report == nil {
 		return
 	}
-	completed := RunReporter(func() { report(detachedReporterCtx(ctx)) }, budget)
+	completed, _ := RunReporter(func() { report(detachedReporterCtx(ctx)) }, budget)
 	if !completed {
 		logReporterTimeout(component, budget)
 	}
