@@ -4,6 +4,6 @@ go 1.26.0
 
 require gopkg.in/yaml.v3 v3.0.1
 
-require github.com/oekit/pkg v0.74.0
+require github.com/oekit/pkg v0.74.1
 
 require github.com/oekit/logx v0.15.0
