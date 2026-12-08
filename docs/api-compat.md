@@ -24,7 +24,7 @@
 | 包 | 级别 | since | 一句话 |
 |---|---|---|---|
 | `chain` | Stable | v0.7.0 | 框架无关中间件链（Handler/Middleware/Chain/Recovery/Timeout） |
-| `config` | Stable | v0.4.0 | YAML 加载 + struct tag 增强 + Overlay 合并 + Snapshot 热更 |
+| `config` | Stable | v0.16.0 | YAML 加载 + struct tag 增强 + Overlay 合并 + Snapshot 热更 |
 | `governance` | Stable | v0.1.0 | kitex/hertz 共用治理 schema（Parse/Store/Lookup） |
 | `lifecycle` | Stable | v0.1.0 | App 契约 + Manager 优雅关停 + ReadyProbe |
 | `network` | Stable | v0.1.0 | IP 工具（GetPodIP/GetLocalIP/ServerIP/IsPublicIP） |
@@ -36,8 +36,26 @@
 Stable 承诺覆盖：导出符号的存在性、签名、文档化的可观测语义。不覆盖：未导出
 符号、内部实现、日志/错误文案的逐字措辞（除非 godoc 明确将其声明为契约）。
 
-`since` 的口径：**包文件最早出现的已发布 tag**（根模块按顶层 `vX.Y.Z`，
-hertzbridge 按自己的 `transport/hertzbridge/vX.Y.Z` 线）。复算方法：
+`since` 的口径：**承诺起点 = 该包当前级别承诺自哪一版起生效**——取
+**最后一次 breaking 的下一发布版**（根模块按顶层 `vX.Y.Z`，hertzbridge 按
+自己的 `transport/hertzbridge/vX.Y.Z` 线）。
+
+为什么不是「包文件最早出现的已发布 tag」：那个值是**首发布版本**（历史锚点），
+不是**承诺起点**。把两者混为一谈会把「已被 breaking 打断过的版本」划进当前
+级别的自宣承诺窗口——消费方据此以为 v0.15.0 那次 breaking 仍受 Stable 承诺
+保护，实际早已不保护。⇒ `config` 的 since 是 v0.16.0（v0.15.0 breaking 的
+下一发布版），不是首发布版 v0.4.0。
+
+复算方法（找出该包**最后一次 breaking** 的发布版，取其下一发布版）：
+
+```sh
+# 1) 该包历史 breaking 的发布版（查 CHANGELOG 的 Breaking 段 / 版本节）
+grep -n -i 'breaking' CHANGELOG.md
+# 2) 取该 breaking 版本的下一发布版 —— 即承诺起点
+git tag --sort=v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | tail -1
+```
+
+首发布版本（历史锚点，**不是**承诺起点）另算，供对照：
 
 ```sh
 sha=$(git log --diff-filter=A --format=%H -- <包目录> | tail -1)

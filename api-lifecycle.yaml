@@ -28,10 +28,9 @@
 # 字段口径：
 #   - pkg：包路径（相对仓根；根包写作 "."；嵌套包用 / 分隔）。
 #   - level：三档级别之一，必须与该包 package doc 的「// 生命周期: <级别>」标记一致。
-#   - since：**当前级别**的承诺自哪一版起生效（本仓按「包文件最早出现的已发布
-#     顶层 tag」取：git log --diff-filter=A -- <dir> + git tag --contains <sha>；
-#     复算方法见 docs/api-compat.md）。历史 breaking 在 reason 里另记，不改变
-#     首发布版本的口径。
+#   - since：**当前级别**的承诺自哪一版起生效 = **最后一次 breaking 的下一发布版**
+#     （承诺起点，**不是**首发布版本/历史锚点）。复算方法见
+#     docs/api-compat.md。历史 breaking 记在 reason 里。
 #   - reason：定级理由，每条必填——定级是一份承诺，没有理由的承诺无从复核。
 #
 # 纪律：
