@@ -23,9 +23,9 @@ type timeoutConfig struct {
 // WithLatePanicReporter 注入「超时已返回后下游才 panic」的上报钩子。
 //
 // 未注入时走 stdlib slog（component=chain.timeout）；需要对接 Sentry 等
-// 监控体系时注入本钩子。钩子在**panic 隔离**下调用（同 reportIsolated）。
+// 监控体系时注入本钩子。钩子在**panic 隔离**下调用（同 RunReporter）。
 //
-// 钩子另有**时间上界**（core#311）：默认预算 DefaultReporterTimeout（2s），
+// 钩子另有**时间上界**（core#311）：默认预算 DefaultReporterTimeout（1s），
 // 超预算即放弃等待并留痕。钩子拿到的是**脱离取消**的 ctx——超时路径的
 // 请求 ctx 此时早已取消（超时已返回），沿用它会让钩子刚起步就被掐断。
 // 用 WithLatePanicReporterTimeout 调整预算；传 0 = 显式无预算。
@@ -42,7 +42,7 @@ func WithLatePanicReporterTimeout(d time.Duration) TimeoutOption {
 }
 
 // reportLate 上报「无人接收的迟到 panic」。钩子形态与 Recovery 的上报
-// 不同（*PanicError 指针），panic 隔离共用 reportIsolated（core#135 单源）。
+// 不同（*PanicError 指针），panic 隔离与时间预算共用 RunReporter（core#135/core#311 单源）。
 func (c *timeoutConfig) reportLate(ctx context.Context, pv *PanicError) {
 	if c.latePanic != nil {
 		runReporter(ctx, "chain.timeout", c.reporterTimeout, func(rctx context.Context) {

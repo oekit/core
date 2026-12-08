@@ -59,6 +59,22 @@ type ReporterOutcome struct {
 // 钩子自身 panic 被隔离（不逃逸、不打死进程），载荷经 ReporterOutcome 回传
 // 交给调用方按自己的日志面处置。
 //
+// 隔离是**单源**的（core#135 单源 + core#311 合并）：chain 包内所有
+// 「钩子自身可能 panic」的调用点——Recovery 的上报与 Timeout 的迟到 panic
+// 上报——共用本函数这一个隔离壳（参数形态差异由调用点闭包包一层）；
+// 「钩子自身 panic 会打死进程」的论证只留这一份。
+//
+// 为什么必须有隔离：Recovery 的 report 调用发生在**已经 recover 过的 defer
+// 闭包内部**——该闭包里再 panic，同级的其他 defer 已经执行完毕，没有任何
+// recover 会接住它 ⇒ **整个进程退出**。而钩子恰恰是最可能 panic 的
+// 代码（第三方监控 SDK、序列化 req 失败、并发 map 写入等）。
+// middleware/chainmw 的同名钩子早有 reportIsolated，本包这个原始实现漏了。
+//
+// 隔离后钩子自身的失败在本包**静默丢弃**（本包是零依赖的框架无关契约包，
+// 只依赖标准库，没有日志后端可写）；需要观测「reporter 自己也挂了」请改用
+// middleware/chainmw（它有 logx 可记 reporter_panic）或直接消费本函数回传
+// 的 ReporterOutcome。这里优先级明确：保住进程 > 记录钩子失败。
+//
 // 为什么本包用裸 goroutine 而非 concurrency/async：core/chain 是零依赖的
 // 框架无关契约包（只依赖标准库），不能引 concurrency；该 goroutine 自带
 // recover，与同包 Timeout 的下游 goroutine 同一形态。
@@ -120,8 +136,8 @@ func detachedReporterCtx(ctx context.Context) context.Context {
 // component 只用于留痕时的日志字段（"chain.recovery" / "chain.timeout"）。
 //
 // 钩子自身 panic 的处置：本包是零依赖契约包、没有日志后端 ⇒ 按既有口径
-// 静默丢弃（见 reportIsolated 的说明）；有日志面的消费方（middleware/chainmw）
-// 直接用 RunReporter 取 ReporterOutcome 自己记。
+// 静默丢弃（见 RunReporter 的隔离说明）；有日志面的消费方
+// （middleware/chainmw）直接用 RunReporter 取 ReporterOutcome 自己记。
 func runReporter(ctx context.Context, component string, budget time.Duration, report func(context.Context)) {
 	if report == nil {
 		return

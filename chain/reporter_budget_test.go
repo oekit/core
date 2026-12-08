@@ -21,7 +21,7 @@ import (
 // TestRecovery_SlowReporter_DoesNotBlockResponse 钉住核心契约：慢 reporter
 // （sleep 远超预算）**不得**拖住请求路径——500 必须照常写回。
 //
-// 缺陷成因（core#311）：reportIsolated 只做 panic 隔离、没有时间上界，钩子
+// 缺陷成因（core#311）：上报钩子此前只有 panic 隔离、没有时间上界，钩子
 // 与请求 goroutine 同步内联执行。上报后端挂起时，每一个 panic 请求都要等
 // reporter 返回才能写出 500——panic 风暴 + 上报后端抖动 ⇒ reporter 从观测面
 // 劣化为故障放大器。

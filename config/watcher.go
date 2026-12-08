@@ -269,7 +269,7 @@ func (w *ConfigWatcher[T]) Start(ctx context.Context) error {
 	// 订阅用**派生 ctx**（core#312）：Close 需要能取消订阅，而调用方传的
 	// ctx 归调用方所有（生命周期不由 watcher 决定）。派生 ctx 的 cancel
 	// 存进 cancelWatch，Close 时调用 ⇒ 源停止监听。
-	watchCtx, cancelWatch := context.WithCancel(ctx)
+	watchCtx, cancelWatch := context.WithCancel(ctx) //nolint:gosec // G118 误报：cancel 存入 w.cancelWatch，由 Close 的 closeOnce 调用（见 Close 的 cancelWatch 调用点）
 	w.cancelWatch = cancelWatch
 	w.source.Watch(watchCtx, func() {
 		<-ready
@@ -461,7 +461,7 @@ func (w *ConfigWatcher[T]) dispatchLoop() {
 
 // logRecovered 在 panic 收编出口内安全留痕（core#157 单源：deliver 与
 // OverlaySource.Watch 的收编出口共用这一份防御，「收编出口再 panic 会打死
-// goroutine」的论证只留这一份，chain.reportIsolated 同款论证的镜像）。
+// goroutine」的论证只留这一份，chain.RunReporter 同款论证的镜像）。
 //
 // 为什么必须有兜底：收编出口运行在**已消费过 recover 的 defer 闭包内**——
 // 留痕调用（宿主注入的 logger / slog.Default：第三方日志 SDK 内部错误、
