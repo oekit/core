@@ -15,21 +15,39 @@ type TimeoutOption func(*timeoutConfig)
 
 type timeoutConfig struct {
 	latePanic func(ctx context.Context, pv *PanicError)
+	// reporterTimeout 是迟到 panic 上报钩子的时间预算（core#311）。
+	// 零值 = 显式无预算（等钩子自然返回，与本字段引入前逐字一致）。
+	reporterTimeout time.Duration
 }
 
 // WithLatePanicReporter 注入「超时已返回后下游才 panic」的上报钩子。
 //
 // 未注入时走 stdlib slog（component=chain.timeout）；需要对接 Sentry 等
-// 监控体系时注入本钩子。钩子在**panic 隔离**下调用（同 reportIsolated）。
+// 监控体系时注入本钩子。钩子在**panic 隔离**下调用（同 RunReporter）。
+//
+// 钩子另有**时间上界**（core#311）：默认预算 DefaultReporterTimeout（1s），
+// 超预算即放弃等待并留痕。钩子拿到的是**脱离取消**的 ctx——超时路径的
+// 请求 ctx 此时早已取消（超时已返回），沿用它会让钩子刚起步就被掐断。
+// 用 WithLatePanicReporterTimeout 调整预算；传 0 = 显式无预算。
 func WithLatePanicReporter(fn func(ctx context.Context, pv *PanicError)) TimeoutOption {
 	return func(c *timeoutConfig) { c.latePanic = fn }
 }
 
+// WithLatePanicReporterTimeout 调整迟到 panic 上报钩子的时间预算（core#311）。
+//
+// 口径与 WithPanicReporterTimeout 逐字一致：d > 0 为预算；d == 0 为显式
+// 无预算（等钩子自然返回）；d < 0 构造期 panic（fail-loud）。
+func WithLatePanicReporterTimeout(d time.Duration) TimeoutOption {
+	return func(c *timeoutConfig) { c.reporterTimeout = d }
+}
+
 // reportLate 上报「无人接收的迟到 panic」。钩子形态与 Recovery 的上报
-// 不同（*PanicError 指针），panic 隔离共用 reportIsolated（core#135 单源）。
+// 不同（*PanicError 指针），panic 隔离与时间预算共用 RunReporter（core#135/core#311 单源）。
 func (c *timeoutConfig) reportLate(ctx context.Context, pv *PanicError) {
 	if c.latePanic != nil {
-		reportIsolated(func() { c.latePanic(ctx, pv) })
+		runReporter(ctx, "chain.timeout", c.reporterTimeout, func(rctx context.Context) {
+			c.latePanic(rctx, pv)
+		})
 		return
 	}
 	// 默认出口：超时路径的迟到 panic 若不落地就等于**彻底消失**——排障时
@@ -89,9 +107,16 @@ func Timeout(d time.Duration, opts ...TimeoutOption) Middleware {
 		// 不把下游放进独立 goroutine、不派生带 deadline 的 ctx。
 		return func(next Handler) Handler { return next }
 	}
-	cfg := &timeoutConfig{}
+	cfg := &timeoutConfig{reporterTimeout: DefaultReporterTimeout}
 	for _, opt := range opts {
 		opt(cfg)
+	}
+	if cfg.reporterTimeout < 0 {
+		panic(fmt.Sprintf(
+			"chain.Timeout: 负值上报预算 %v（fail-loud，core#311）——负值只会来自上游计算错误；"+
+				"0 表示显式无预算（等钩子自然返回），正值为预算",
+			cfg.reporterTimeout,
+		))
 	}
 	return func(next Handler) Handler {
 		return func(ctx context.Context, req any) (any, error) {

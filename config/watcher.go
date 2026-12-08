@@ -73,7 +73,39 @@ type ConfigWatcher[T any] struct {
 	pendingOnce sync.Once
 	// dispatchRunning 在 dispatchLoop 启动瞬间置位（懒启动的观测点，测试用）。
 	dispatchRunning atomic.Bool
+
+	// ---- 关停与背压（core#312） ----
+	//
+	// cancelWatch 是 Start 时派生给 ConfigSource.Watch 的可取消 ctx 的
+	// cancel 函数：Close 据此**取消订阅**（ConfigSource 契约：ctx 取消时
+	// 停止监听）。此前 watcher 无 Close 语义，订阅只能靠调用方自己取消 ctx，
+	// 且 dispatchLoop 永不退出——关停后到达的配置变更仍会跑 Reload →
+	// onChange → 消费方拿**已关闭的资源**做重建（core#312）。
+	cancelWatch context.CancelFunc
+	// closed 在 Close 后置位：watch 回调与 Reload 据此拒绝再入队（关停后
+	// 不再投递）。
+	closed atomic.Bool
+	// closeOnce 保证 Close 幂等（AGENTS.md「组件 Close 统一 Close(ctx) error
+	// + sync.Once 幂等」）。
+	closeOnce sync.Once
+	// maxPending 是回调投递队列的长度上限（背压，core#312）。超出时**合并
+	// 队尾两条**而非无限增长（链式完整性保持：被合并的两条变成
+	// (old_i, new_{i+1})，消费方看到的仍是合法的 old→new 序列，最终配置
+	// 一定送达）并记 WARN 留痕。
+	maxPending int
+	// coalescedCount 累计被合并掉的事件数（可观测面）。
+	coalescedCount atomic.Int64
+	// droppedCount 累计因超过上限而被合并掉的事件数（与 coalescedCount 同
+	// 口径，单独计数便于告警阈值判定）。
+	droppedCount atomic.Int64
 }
+
+// defaultMaxPending 是回调投递队列的默认长度上限（core#312）。
+//
+// 取 256：正常运维连更（人工改配置、保存即生效）远低于此量级；而「慢回调
+// （回调里重建下游连接池、热更大配置，秒级）× 高频源」这一组合下，无界
+// 队列会让内存按事件数线性涨——上限把最坏情况钉在「256 份配置快照」。
+const defaultMaxPending = 256
 
 // pendingChange 是一次待投递的回调：fn 在**入队时**捕获——OnChange 换了
 // 新回调后，旧回调不会收到它注册之后才入队的事件之外的事件（投递时再读
@@ -93,12 +125,75 @@ func (w *ConfigWatcher[T]) logger() *slog.Logger { return w.loggerV.Load() }
 //   - parser: 配置解析函数（如 YAML 解析）
 func NewConfigWatcher[T any](source ConfigSource, parser func([]byte) (*T, error)) *ConfigWatcher[T] {
 	w := &ConfigWatcher[T]{
-		source: source,
-		parser: parser,
+		source:     source,
+		parser:     parser,
+		maxPending: defaultMaxPending,
 	}
 	w.pendingCond = sync.NewCond(&w.pendingMu)
 	w.loggerV.Store(slog.Default().With("component", "config-watcher"))
 	return w
+}
+
+// SetMaxPending 设置回调投递队列的长度上限（core#312，背压）。
+//
+// n <= 0：恢复默认（defaultMaxPending）。队列超出上限时**合并队尾两条**
+// （保持链式完整性：被合并的两条变成 (old_i, new_{i+1})，消费方看到的仍是
+// 合法的 old→new 序列，最终配置一定送达）并记 WARN 留痕——不是静默丢弃。
+//
+// 缺省上限 256 已足够覆盖正常运维连更；调用方极少需要调整，本方法存在的
+// 意义是让「回调极慢 + 源极高频」的宿主能把内存上限压得更低。
+func (w *ConfigWatcher[T]) SetMaxPending(n int) {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	if n <= 0 {
+		n = defaultMaxPending
+	}
+	w.maxPending = n
+}
+
+// CoalescedCount 返回累计被合并掉的事件数（core#312，可观测面）。
+//
+// 正常负载下恒为 0；持续非零 ⇒ 回调跟不上配置变更速率（慢回调 × 高频源），
+// 应当排查消费方。
+func (w *ConfigWatcher[T]) CoalescedCount() int64 {
+	return w.coalescedCount.Load()
+}
+
+// Close 关闭 watcher：取消源订阅 + 停止 dispatchLoop + 排空 pending
+// （core#312）。
+//
+// 此前 watcher **无 Close 语义**（godoc 曾自认「与既有行为一致」）：订阅
+// 只能靠调用方自己取消 ctx，dispatchLoop 永不退出。⇒ 关停序列里资源
+// （DB 连接、客户端）已在 PhaseClose 关闭，此后到达的配置变更仍会跑
+// Reload → onChange → 消费方拿**已关闭的资源**做重建，错误只被隔离成
+// 日志，关停日志里出现一批「onChange panicked」噪音，运维还要分辨
+// 「关停噪音」与「真故障」。
+//
+// Close 后：
+//   - 源订阅被取消（不再收到变更回调）；
+//   - dispatchLoop 退出（不再投递任何回调）；
+//   - pending 被排空丢弃（关停期内的配置变更不再惊动消费方）；
+//   - 后续的 Reload 调用返回错误（不再 Swap、不再入队）。
+//
+// 幂等（sync.Once）：重复 Close 只生效一次，返回 nil。
+//
+// ctx 参数：用于**排空 pending**时的等待上界——Close 本身不做 IO，
+// ctx 取消不影响其语义（排空是丢弃，不是等待完成）。
+func (w *ConfigWatcher[T]) Close(ctx context.Context) error {
+	w.closeOnce.Do(func() {
+		w.closed.Store(true)
+		// 取消源订阅：ConfigSource 契约「ctx 取消时停止监听」。
+		if w.cancelWatch != nil {
+			w.cancelWatch()
+		}
+		// 停 dispatchLoop：置位 closed 后广播，唤醒可能正阻塞在
+		// pendingCond.Wait 上的 dispatch goroutine，让它看到 closed 并退出。
+		w.pendingMu.Lock()
+		w.pending = nil
+		w.pendingMu.Unlock()
+		w.pendingCond.Broadcast()
+	})
+	return nil
 }
 
 // SetLogger 设置自定义日志记录器。
@@ -148,6 +243,16 @@ func (w *ConfigWatcher[T]) Get() *T {
 // nil ctx 按 Background 处理（core#159 的 OrBackground 全仓口径，
 // F11 ①）——真实 source 在 Watch 里读 ctx.Done 决定生命周期，nil 会直接
 // 解引用 panic。
+//
+// # ctx 应派生自应用根 ctx（core#312）
+//
+// ctx 取消会停止**源监听**，但**不会**停止 dispatch goroutine、也不会排空
+// 已入队的回调 ⇒ 只靠 ctx 取消的 watcher 在关停后仍可能向消费方投递回调
+// （消费方资源此时可能已关闭）。
+//
+// ⇒ 推荐把 ctx 派生自应用根 ctx（bootstrap 的 app.Context()），并在关停
+// 序列里调用 Close(ctx) 收口：Close 取消订阅、停 dispatchLoop、排空 pending。
+// 两道闸（ctx + Close）各自负责一半，缺一不可。
 func (w *ConfigWatcher[T]) Start(ctx context.Context) error {
 	ctx = contextx.OrBackground(ctx)
 
@@ -161,8 +266,18 @@ func (w *ConfigWatcher[T]) Start(ctx context.Context) error {
 	// 先订阅：Watch 返回后到达的变更必有回调。回调在首载完成前阻塞
 	// （ready 门控），保证「回调读到的内容不早于首快照应用」。
 	ready := make(chan struct{})
-	w.source.Watch(ctx, func() {
+	// 订阅用**派生 ctx**（core#312）：Close 需要能取消订阅，而调用方传的
+	// ctx 归调用方所有（生命周期不由 watcher 决定）。派生 ctx 的 cancel
+	// 存进 cancelWatch，Close 时调用 ⇒ 源停止监听。
+	watchCtx, cancelWatch := context.WithCancel(ctx) //nolint:gosec // G118 误报：cancel 存入 w.cancelWatch，由 Close 的 closeOnce 调用（见 Close 的 cancelWatch 调用点）
+	w.cancelWatch = cancelWatch
+	w.source.Watch(watchCtx, func() {
 		<-ready
+		// 关停后不再触发重载（core#312）：Close 之后到达的变更不得再惊动
+		// 消费方（此刻消费方的资源可能已关闭）。
+		if w.closed.Load() {
+			return
+		}
 		if err := w.Reload(); err != nil {
 			w.logger().Error("config reload failed", logkey.Err, err)
 		}
@@ -193,7 +308,18 @@ func (w *ConfigWatcher[T]) Start(ctx context.Context) error {
 // 注入）在记录这条日志时再 panic 也只降级 stderr 留痕，循环照样存续。
 //
 // 首次有回调可投递时才启动 dispatch goroutine；它与 watcher 同生命周期
-// （watcher 无 Close 语义，与既有行为一致）。
+// ——**Close 后该 goroutine 退出**（core#312：此前 watcher 无 Close 语义、
+// dispatchLoop 永不退出，关停后仍会投递回调）。
+//
+// # 生命周期与背压（core#312）
+//
+//   - **Close**：取消源订阅 + 停 dispatchLoop + 排空 pending。Close 之后
+//     到达的配置变更不再触发回调（消费方资源可能已关闭）；重复 Close 幂等。
+//   - **Start 的 ctx**：推荐派生自**应用根 ctx**（如 bootstrap 的
+//     app.Context()），使 watcher 的生命周期与应用生命周期对齐。ctx 取消
+//     仍会停止源监听，但**不会**停止 dispatchLoop——那由 Close 负责。
+//   - **背压**：投递队列有上限（默认 256，见 SetMaxPending）。超出时合并
+//     队尾两条并记 WARN（最终配置一定送达，链式完整性保持）。
 func (w *ConfigWatcher[T]) OnChange(fn func(old, new *T)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -209,6 +335,11 @@ func (w *ConfigWatcher[T]) OnChange(fn func(old, new *T)) {
 // goroutine 上随后按序投递（core#137）——回调不再在 Reload 的调用栈上同步
 // 执行，也不在 watcher 内部锁内执行。
 func (w *ConfigWatcher[T]) Reload() error {
+	// 关停后拒绝重载（core#312）：Close 之后不得再 Swap 新配置、不得再
+	// 入队投递（此刻消费方的资源可能已关闭）。
+	if w.closed.Load() {
+		return pkgerrors.New("config watcher: closed; reload rejected")
+	}
 	data, err := w.source.Read()
 	if err != nil {
 		return err
@@ -246,13 +377,48 @@ func (w *ConfigWatcher[T]) Reload() error {
 	// 回调入队（仍在 dispatchMu 内 ⇒ 入队序 = Swap 序 ⇒ 投递保序），
 	// 执行在 dispatch goroutine 上（锁外）——core#137。
 	var fn func(old, new *T)
+	coalesced := 0
 	w.mu.Lock()
 	fn = w.onChange
 	w.mu.Unlock()
 	if fn != nil && oldCfg != nil {
 		w.pendingMu.Lock()
+		if w.closed.Load() {
+			// 关停后不再投递（core#312）：pending 一律丢弃。
+			w.pendingMu.Unlock()
+			w.dispatchMu.Unlock()
+			return nil
+		}
 		w.pending = append(w.pending, pendingChange[T]{fn: fn, old: oldCfg, nw: newCfg})
+		// 背压（core#312）：队列超出上限时**合并队尾两条**而非无限增长。
+		//
+		// 为什么合并而不是丢中间那条：合并保持**链式完整性**——被合并的两条
+		// (old_i, new_i) 与 (old_{i+1}, new_{i+1}) 变成 (old_i, new_{i+1})，
+		// 消费方看到的仍是合法的 old→new 序列（每条的 old 恰是上一条的
+		// new），最终配置一定送达；而丢中间那条会留下一个「old 与上一条的
+		// new 不连续」的序列，消费方按 old/new 做 diff 时会算出一次虚假的
+		// 大跨度变更。
+		//
+		// 为什么必须有上界：慢回调（回调里重建下游连接池、热更大配置，秒级）
+		// + 高频源（运维连续保存、多子源 OverlaySource 扇入叠加）时，入队
+		// 速率可持续高于投递速率 ⇒ 无界队列 + 每条两份 *T 快照 ⇒ 进程内存
+		// 按事件数线性涨，且**无任何告警点**（core#312）。
+		if len(w.pending) > w.maxPending {
+			n := len(w.pending)
+			w.pending[n-2].nw = w.pending[n-1].nw
+			w.pending = w.pending[:n-1]
+			w.coalescedCount.Add(1)
+			w.droppedCount.Add(1)
+			coalesced = n
+		}
 		w.pendingMu.Unlock()
+		if coalesced > 0 {
+			w.logger().Warn("config onChange queue coalesced (backpressure)",
+				"queue_len", coalesced-1,
+				"max_pending", w.maxPending,
+				"coalesced_total", w.coalescedCount.Load(),
+			)
+		}
 		w.pendingCond.Signal()
 		w.pendingOnce.Do(func() { go w.dispatchLoop() })
 	}
@@ -270,7 +436,20 @@ func (w *ConfigWatcher[T]) dispatchLoop() {
 	for {
 		w.pendingMu.Lock()
 		for len(w.pending) == 0 {
+			// 关停后退出 dispatchLoop（core#312）：此前它永不退出，关停后
+			// 仍会投递回调（消费方资源可能已关闭）。Close 会置位 closed 并
+			// Broadcast 唤醒本 goroutine。
+			if w.closed.Load() {
+				w.pendingMu.Unlock()
+				return
+			}
 			w.pendingCond.Wait()
+		}
+		if w.closed.Load() {
+			// Close 之后到达的队列：排空丢弃，不再投递。
+			w.pending = nil
+			w.pendingMu.Unlock()
+			return
 		}
 		item := w.pending[0]
 		w.pending = w.pending[1:]
@@ -282,7 +461,7 @@ func (w *ConfigWatcher[T]) dispatchLoop() {
 
 // logRecovered 在 panic 收编出口内安全留痕（core#157 单源：deliver 与
 // OverlaySource.Watch 的收编出口共用这一份防御，「收编出口再 panic 会打死
-// goroutine」的论证只留这一份，chain.reportIsolated 同款论证的镜像）。
+// goroutine」的论证只留这一份，chain.RunReporter 同款论证的镜像）。
 //
 // 为什么必须有兜底：收编出口运行在**已消费过 recover 的 defer 闭包内**——
 // 留痕调用（宿主注入的 logger / slog.Default：第三方日志 SDK 内部错误、
