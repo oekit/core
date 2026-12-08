@@ -1,3 +1,7 @@
+## [transport/hertzbridge/v0.1.2] — 2026-12-08
+
+- build(hertzbridge): 父模块地板对齐 core v0.23.0
+
 ## [v0.23.0] — 2026-12-08
 
 - fix(chain): panic 上报钩子补时间预算（panic 隔离 + 时间上界 + 脱离取消的 ctx），慢 reporter 不再拖死请求路径；导出 RunReporter/ReporterOutcome 供跨仓复用（#311）
