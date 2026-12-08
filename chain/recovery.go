@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"time"
 )
 
 // PanicError 是 Recovery 把下游 panic 转换出的错误。
@@ -42,6 +43,9 @@ type RecoveryOption func(*recoveryConfig)
 
 type recoveryConfig struct {
 	reporter func(ctx context.Context, req any, pv PanicError)
+	// reporterTimeout 是上报钩子的时间预算（core#311）。
+	// 零值 = 显式无预算（等钩子自然返回，与本字段引入前逐字一致）。
+	reporterTimeout time.Duration
 }
 
 // WithPanicReporter 注入监控上报钩子（transport 无关版；panic 转换为
@@ -50,11 +54,34 @@ type recoveryConfig struct {
 // 钩子在**panic 隔离**下被调用：钩子内部 panic 被吞掉、本次上报丢弃，
 // 不影响原始 panic 的错误返回（见 reportIsolated 的说明）。
 //
+// 钩子另有**时间上界**（core#311）：默认预算 DefaultReporterTimeout（2s），
+// 超预算即放弃等待并留痕（本次 panic 未进监控后端）。这是「上报后端挂起
+// 不能把 500 响应一起拖死」的保证——此前钩子与请求 goroutine 同步内联
+// 执行，只有 panic 隔离、没有时间上界，panic 风暴叠加上报后端抖动时
+// reporter 会从观测面劣化为故障放大器。钩子拿到的是**脱离取消**的 ctx
+// （请求 ctx 在 handler 返回后即取消，钩子刚起步就被掐断＝最需要它的
+// 时刻反而上报不出去），ctx 的值（trace_id 等）照常透传。
+// 用 WithPanicReporterTimeout 调整预算；传 0 = 显式无预算（等钩子自然返回）。
+//
 // 与 middleware/chainmw.WithRecoveryReporter 的差异：那边参数是
 // *PanicError 且带 logx 日志；本包为了保持零依赖与既有调用面不做统一
 // （改签名对显式声明函数类型的调用方是编译期破坏）。
 func WithPanicReporter(fn func(ctx context.Context, req any, pv PanicError)) RecoveryOption {
 	return func(c *recoveryConfig) { c.reporter = fn }
+}
+
+// WithPanicReporterTimeout 调整上报钩子的时间预算（core#311）。
+//
+// d > 0：钩子最多被等待 d（超预算即放弃等待并留痕）；
+// d == 0：**显式无预算**——等钩子自然返回（与本选项引入前的既有行为逐字
+// 一致，供「上报必须完成、宁可拖慢响应」的调用方显式选择；与同包
+// Timeout(0)「显式无超时」口径同构）；
+// d < 0：构造期 panic（fail-loud，AGENTS.md「Option 非法值总则①」）——
+// 负值只可能来自上游计算错误。
+//
+// 缺省（未传本选项）为 DefaultReporterTimeout（2s）。
+func WithPanicReporterTimeout(d time.Duration) RecoveryOption {
+	return func(c *recoveryConfig) { c.reporterTimeout = d }
 }
 
 // reportIsolated 在 panic 隔离下调用钩子（core#135 单源：chain 包内所有
@@ -80,9 +107,16 @@ func reportIsolated(report func()) {
 // Recovery 返回 panic 恢复中间件：下游 panic 被转换为 *PanicError 返回，
 // 链不中断（调用方拿到 error 而非进程崩溃）。
 func Recovery(opts ...RecoveryOption) Middleware {
-	cfg := &recoveryConfig{}
+	cfg := &recoveryConfig{reporterTimeout: DefaultReporterTimeout}
 	for _, opt := range opts {
 		opt(cfg)
+	}
+	if cfg.reporterTimeout < 0 {
+		panic(fmt.Sprintf(
+			"chain.Recovery: 负值上报预算 %v（fail-loud，core#311）——负值只会来自上游计算错误；"+
+				"0 表示显式无预算（等钩子自然返回），正值为预算",
+			cfg.reporterTimeout,
+		))
 	}
 	return func(next Handler) Handler {
 		return func(ctx context.Context, req any) (resp any, err error) {
@@ -90,7 +124,9 @@ func Recovery(opts ...RecoveryOption) Middleware {
 				if r := recover(); r != nil {
 					pv := PanicError{Value: r, Stack: string(debug.Stack())}
 					if cfg.reporter != nil {
-						reportIsolated(func() { cfg.reporter(ctx, req, pv) })
+						runReporter(ctx, "chain.recovery", cfg.reporterTimeout, func(rctx context.Context) {
+							cfg.reporter(rctx, req, pv)
+						})
 					}
 					resp, err = nil, &pv
 				}
@@ -104,7 +140,9 @@ func Recovery(opts ...RecoveryOption) Middleware {
 			// 上报钩子漏掉这类 panic。
 			var pe *PanicError
 			if errors.As(err, &pe) && cfg.reporter != nil {
-				reportIsolated(func() { cfg.reporter(ctx, req, *pe) })
+				runReporter(ctx, "chain.recovery", cfg.reporterTimeout, func(rctx context.Context) {
+					cfg.reporter(rctx, req, *pe)
+				})
 			}
 			return resp, err
 		}
