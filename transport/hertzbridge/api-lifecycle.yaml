@@ -1,5 +1,8 @@
 # transport/hertzbridge API 生命周期清单（嵌套模块，独立成册）
 #
+# 口径单源见 oekit/matrix-tools/docs/api-lifecycle-guide.md
+# （三档分级、breaking 定义、since 复算公式、嵌套模块边界与 symbols remove 纪律）。
+#
 # 本文件只登记 module github.com/oekit/core/transport/hertzbridge 自己的包。
 # 根模块 core 的 api-lifecycle.yaml **不得**登记本包：本目录自带 go.mod，
 # 是独立模块（独立 module 路径、独立 tag 线 transport/hertzbridge/vX.Y.Z、
