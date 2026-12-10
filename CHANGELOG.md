@@ -1,3 +1,7 @@
+## [v0.23.1] — 2026-12-10
+
+- docs(api-compat): 补单源口径书引用（#320）; docs: 版本引用对齐（#317）
+
 ## [transport/hertzbridge/v0.1.2] — 2026-12-08
 
 - build(hertzbridge): 父模块地板对齐 core v0.23.0
