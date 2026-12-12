@@ -57,12 +57,16 @@ func TestConfigWatcher_OnChangeReentrantReload(t *testing.T) {
 			t.Fatal("onChange 重入 Reload 死锁（core#137）：回调未在预算内全部投递")
 		}
 	}
+	// 有界等待而非 default 非阻塞检查（core#339）：2 次 entered 后外层
+	// Reload goroutine 可能尚未走到 done <-，调度毛刺下 default 抢跑判红
+	// ——死锁形态已由上方 entered 的 3s 等待兜底，此处保留第二检测层但
+	// 给它同样的有界预算。
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("reload: %v", err)
 		}
-	default:
+	case <-time.After(3 * time.Second):
 		t.Fatal("首次 Reload 未返回（重入死锁）")
 	}
 	if w.Get().Name != "gen2" {
