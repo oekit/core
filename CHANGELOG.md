@@ -1,3 +1,9 @@
+## [v0.24.0] — 2026-12-22
+
+- BREAKING(lifecycle): AddResourceTimeout 并入 App 接口，删除 ResourceAdderWithTimeout 与 AddResourceWithTimeout 兼容回退（回退静默忽略逐资源预算）
+BREAKING(chain): PanicError 改为 pkg/errors.PanicError 类型别名（Stack string→[]byte、Error() 文案带类型段），不再自持第二份载体
+BREAKING(network): GetPodIP 改为 (string, error) 并删除 127.0.0.1 失败回退（fail-closed，失败打 ERROR 并上抛）
+
 ## [v0.23.1] — 2026-12-10
 
 - docs(api-compat): 补单源口径书引用（#320）; docs: 版本引用对齐（#317）
