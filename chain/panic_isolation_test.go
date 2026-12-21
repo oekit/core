@@ -125,7 +125,7 @@ func TestTimeout_LatePanic_Reported(t *testing.T) {
 	if got[0].Value != "late-boom" {
 		t.Fatalf("上报的 panic 值 = %v，want late-boom", got[0].Value)
 	}
-	if got[0].Stack == "" {
+	if len(got[0].Stack) == 0 {
 		t.Fatal("迟到的 PanicError 应带调用栈，否则无法定位")
 	}
 }
@@ -243,7 +243,7 @@ func TestTimeout_LateWrappedPanic_Reported(t *testing.T) {
 	var mu sync.Mutex
 	var got []*chain.PanicError
 
-	sentinel := &chain.PanicError{Value: "wrapped-late-boom", Stack: "fake-stack"}
+	sentinel := &chain.PanicError{Value: "wrapped-late-boom", Stack: []byte("fake-stack")}
 	h := chain.Finalize(
 		func(context.Context, any) (any, error) {
 			time.Sleep(80 * time.Millisecond)

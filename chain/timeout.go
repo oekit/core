@@ -56,7 +56,7 @@ func (c *timeoutConfig) reportLate(ctx context.Context, pv *PanicError) {
 	slog.Default().With("component", "chain.timeout").Error(
 		"[panic] 超时返回后下游才 panic（错误已无调用方接收）",
 		"panic", pv.Value,
-		"stack", pv.Stack,
+		"stack", string(pv.Stack),
 	)
 }
 
@@ -178,7 +178,7 @@ func Timeout(d time.Duration, opts ...TimeoutOption) Middleware {
 				// *PanicError），错误语义与直接调用 Recovery 一致。
 				defer func() {
 					if r := recover(); r != nil {
-						pv := &PanicError{Value: r, Stack: string(debug.Stack())}
+						pv := &PanicError{Value: r, Stack: debug.Stack()}
 						deliver(result{err: pv}, pv)
 					}
 				}()

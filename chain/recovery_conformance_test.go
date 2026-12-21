@@ -16,8 +16,8 @@ import (
 // goroutine 收编）必须与 pkg 规范载体同语义——errors.As 可判定、panic 值
 // 身份保持、非空栈、nil/typed-nil 安全、panic(err) 身份透传。
 //
-// 本包生产仍保持 stdlib-only（不 import pkg）：契约套件只在 _test.go 消费，
-// 测试依赖不进入生产依赖图。
+// 载体类型与 pkg/errors.PanicError 单源（类型别名），本套件钉住别名后的
+// 可观测语义与规范载体一致。
 func TestPanicErrorConformance(t *testing.T) {
 	panictest.Run(t, panictest.Checks{
 		Name: "core/chain.PanicError",
@@ -51,7 +51,7 @@ func TestPanicErrorConformance(t *testing.T) {
 		// core/chain 没有导出构造器；载体字段直接可构造。nil 输入在此
 		// 走「nil-Value 载体」语义（套件同时接受 nil 返回与 nil-Value 载体）。
 		New: func(value any) error {
-			return &chain.PanicError{Value: value, Stack: string(debug.Stack())}
+			return &chain.PanicError{Value: value, Stack: debug.Stack()}
 		},
 		Value: func(err error) any {
 			var pe *chain.PanicError
@@ -63,7 +63,7 @@ func TestPanicErrorConformance(t *testing.T) {
 		Stack: func(err error) string {
 			var pe *chain.PanicError
 			if errors.As(err, &pe) {
-				return pe.Stack
+				return string(pe.Stack)
 			}
 			return ""
 		},

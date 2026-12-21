@@ -193,7 +193,7 @@ var errNoLocalIP = errors.New("network: no suitable local IP found")
 // 「非回环 IPv4」，core#87 只挡了「形状非法」，core#120 补上「语义非法」）：
 // 注入串写错（not-an-ip、带端口的 1.2.3.4:8080、IPv6）与语义非法（127.0.0.1
 // 等回环、0.0.0.0 未指定——以它们注册的实例不可被其他节点拨号，同文件
-// podIPFallback 对回环是 ERROR 级口径）都不再原样返回（core#87 此前 err=nil
+// GetPodIP 失败返回 error）都不再原样返回（core#87 此前 err=nil
 // 且错误地址直达注册面，与同文件其余路径的 fail-closed 口径相反）——非法值打
 // WARN 后忽略，回退网卡探测；判据用 net.IP 标准方法，v4-mapped 写法
 // （::ffff:127.0.0.1）同判。
@@ -220,31 +220,26 @@ func GetLocalIP() (string, error) {
 	return "", errNoLocalIP
 }
 
-// GetPodIP 返回本机 IP 地址（无 error 版本，适合无法处理 error 的注册场景）。
-// 优先读取 POD_IP 环境变量，其次遍历网卡；失败时回退到 127.0.0.1。
-// 回退**不再是静默的**（oekit#141）：ERROR 级日志可观测——回环地址对其他
-// 节点不可拨号，以它注册出去的实例永远无法被拨通；注册侧防线（如
-// registry.ParseAddr）已按 fail-closed 拒绝回环地址，这里的 ERROR 是
-// 「注册为什么被拒」的第一现场（IPv6-only 环境、POD_IP 未注入、多网卡
-// 取不到 IPv4 都会走到这里）。
-// 这是 GetLocalIP 的便捷封装。注册面消费方：registry/netutil、
-// nns/client/register（core#223——此前名单 uidgen、nacos 是 ekit 单体
-// 时代残留，kitx/uidgen 与 registry/nacos 全目录零引用）。
-func GetPodIP() string {
-	ip, err := GetLocalIP()
-	if err != nil {
-		return podIPFallback(err)
-	}
-	return ip
+// GetPodIP 返回本机 IP 地址（GetLocalIP 的便捷入口）：优先读取 POD_IP
+// 环境变量，其次遍历网卡；失败时**返回 error**（不再回退 127.0.0.1）——
+// 回环地址对其他节点不可拨号，以它注册出去的实例永远无法被拨通，静默回退
+// 是 fail-open 脚枪（IPv6-only 环境、POD_IP 未注入、多网卡取不到 IPv4 都
+// 会走到这里）。失败时打 ERROR 日志留痕（「注册为什么失败」的第一现场），
+// 并把原始 error 原样上抛，调用方（registry/netutil、nns/client/register）
+// 必须 fail-closed 拒绝注册。
+func GetPodIP() (string, error) {
+	return getPodIP(GetLocalIP)
 }
 
-// podIPFallback 是 GetPodIP 的回退路径（独立成函数便于测试）：打 ERROR 后
-// 返回回环地址。返回值保持历史行为不变——调用方若拿它去注册，会被注册侧
-// 的回环拒绝（registry#64）拦下；本函数的价值是让「为什么」可见。
-func podIPFallback(err error) string {
-	// 字段名用单源 logkey.Err（core#149）：此前手写 "error" 与矩阵统一的
-	// "err" 真实分裂——按 err 检索 GetPodIP 回退告警查不到这条记录。
-	slog.Error("network: GetLocalIP 失败，GetPodIP 回退 127.0.0.1——回环地址不可被其他节点拨号，注册侧应拒绝（oekit#141）",
-		"component", "network.podip", logkey.Err, err)
-	return "127.0.0.1"
+// getPodIP 是 GetPodIP 的可测内核（local 注入便于测试失败路径）。
+func getPodIP(local func() (string, error)) (string, error) {
+	ip, err := local()
+	if err != nil {
+		// 字段名用单源 logkey.Err（core#149）：此前手写 "error" 与矩阵统一的
+		// "err" 真实分裂——按 err 检索 GetPodIP 告警查不到这条记录。
+		slog.Error("network: GetLocalIP 失败——无可用本机 IP，注册侧应 fail-closed 拒绝（oekit#141）",
+			"component", "network.podip", logkey.Err, err)
+		return "", err
+	}
+	return ip, nil
 }

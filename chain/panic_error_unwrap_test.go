@@ -25,7 +25,7 @@ func (e *bizSentinel) Error() string { return "biz error: " + e.code }
 // 时必须原样返回，errors.Is / errors.As 穿透 *PanicError 直达原始错误。
 func TestPanicError_Unwrap_ErrorValue(t *testing.T) {
 	sentinel := &bizSentinel{code: "x001"}
-	err := error(&chain.PanicError{Value: sentinel, Stack: "stack"})
+	err := error(&chain.PanicError{Value: sentinel, Stack: []byte("stack")})
 
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("errors.Is 应穿透 PanicError 命中原始哨兵，实得 %v", err)
@@ -119,7 +119,7 @@ func TestPanicError_Unwrap_NonErrorValueNil(t *testing.T) {
 	if errors.Is(err, errBoom) {
 		t.Fatal("panic 值非 error 时不得伪造与任何哨兵的身份匹配")
 	}
-	if want := "panic: string-boom"; pe.Error() != want {
+	if want := "panic: string: string-boom"; pe.Error() != want {
 		t.Fatalf("Error() = %q，want %q（非 error 值行为不变）", pe.Error(), want)
 	}
 }

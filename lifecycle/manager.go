@@ -246,7 +246,7 @@ func (m *Manager) AddCloser(name string, closer interface{ Close() error }, time
 	m.Add(name, func(_ context.Context) error { return closer.Close() }, timeout)
 }
 
-// AddResourceTimeout 实现 [ResourceAdderWithTimeout]：注册一个带独立关停
+// AddResourceTimeout 实现 [App.AddResourceTimeout]：注册一个带独立关停
 // 预算的资源（core#227）。参数顺序与 bootstrap.App.AddResourceTimeout
 // 逐字一致（name, timeout, closer），两个实现可直接互换。
 //

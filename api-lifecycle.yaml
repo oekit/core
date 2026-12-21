@@ -61,8 +61,8 @@ packages:
   # ── Stable（7 个）：有真实下游 + 判据面已定型 ──
   - pkg: chain
     level: Stable
-    since: v0.7.0
-    reason: transport 无关中间件链原语（Handler/Middleware/Chain/Finalize/Recovery/Timeout + PanicError），自 v0.7.0 随 go-kratos 对齐立包。实测消费方 3 个仓 11 处 import（middleware 7、hertz 2、kitex 2）——middleware 根包与 chainmw 内核、hertz/kitex 两侧 chainmw 都单源消费本包。历史变更均为修复或 additive：v0.12.1 下游 panic 收编、v0.14.1 Timeout(0) 定义为显式无超时（向文档语义收敛）、v0.16.0 PanicError.Unwrap additive、v0.19.0 迟到 panic 上报补 errors.As（CHANGELOG 记为 fix，无导出签名变化）。判据面自 v0.7.0 未变。
+    since: v0.24.0
+    reason: transport 无关中间件链原语（Handler/Middleware/Chain/Finalize/Recovery/Timeout + PanicError），自 v0.7.0 随 go-kratos 对齐立包。实测消费方 3 个仓 11 处 import（middleware 7、hertz 2、kitex 2）——middleware 根包与 chainmw 内核、hertz/kitex 两侧 chainmw 都单源消费本包。历史变更均为修复或 additive：v0.12.1 下游 panic 收编、v0.14.1 Timeout(0) 定义为显式无超时（向文档语义收敛）、v0.16.0 PanicError.Unwrap additive、v0.19.0 迟到 panic 上报补 errors.As（CHANGELOG 记为 fix，无导出签名变化）。v0.24.0 BREAKING：PanicError 改为 pkg/errors.PanicError 的类型别名（Stack 由 string 变 []byte，Error() 文案改为带类型段 "panic: <类型>: <值>"；不再自持第二份载体，链包 import pkg/errors）；判据面自此版重启。
   - pkg: config
     level: Stable
     since: v0.16.0
@@ -73,12 +73,12 @@ packages:
     reason: kitex/hertz 共用的治理配置模板 schema（retry/timeout_ms/circuit_breaker/limiter）+ Parse/Store/Lookup 族，自 v0.1.0 起发布。实测消费方 2 个仓 3 处 import（hertz/governance 2、kitex/nacosgov 1）——两侧治理热更都消费同一份 schema。历史无导出签名 BREAKING：v0.13.4 补路径前缀匹配、v0.14.1 错误链改双 %w、v0.19.x 新增泛型 LookupPathKey（additive）、v0.22.0 严格解码兑现文档已声明的「未知字段/非法值拒载」契约（向文档语义收敛的修复）。schema version 1 与 key 匹配口径已定型。
   - pkg: lifecycle
     level: Stable
-    since: v0.1.0
-    reason: transport 适配层依赖的应用生命周期契约（App + ResourceAdderWithTimeout）与 Manager 优雅关停（closer/teardown/drain/信号/ReadyProbe），自 v0.1.0 起发布。实测消费方 4 个仓 38 处 import（bootstrap 29、kitex 5、hertz 3、nns 1）——本仓最大消费面之一，bootstrap.App 隐式满足 App 契约。历史演进以 additive 为主：v0.6.0 Manager 迁入（新增类型）、v0.17.0 ReadyProbe、v0.18.0 ResourceAdderWithTimeout 可选接口（不扩 App，避免实现方被迫补方法）、v0.20.0 AddInPhase 五相位；v0.14.1/v0.15.0 的关停语义与错误文案修复已完成公告。判据面已定型。
+    since: v0.24.0
+    reason: transport 适配层依赖的应用生命周期契约（App）与 Manager 优雅关停（closer/teardown/drain/信号/ReadyProbe），自 v0.1.0 起发布。实测消费方 4 个仓 38 处 import（bootstrap 29、kitex 5、hertz 3、nns 1）——本仓最大消费面之一，bootstrap.App 隐式满足 App 契约。历史演进以 additive 为主：v0.6.0 Manager 迁入（新增类型）、v0.17.0 ReadyProbe、v0.18.0 ResourceAdderWithTimeout 可选接口（不扩 App，避免实现方被迫补方法）、v0.20.0 AddInPhase 五相位；v0.14.1/v0.15.0 的关停语义与错误文案修复已完成公告。v0.24.0 BREAKING：AddResourceTimeout 并入 App 接口并删除 ResourceAdderWithTimeout/AddResourceWithTimeout 兼容回退（回退路径会静默忽略逐资源预算）；自实现 App 须补 AddResourceTimeout；判据面自此版重启。
   - pkg: network
     level: Stable
-    since: v0.1.0
-    reason: IP 工具（GetPodIP/GetLocalIP/ServerIP/IsPublicIP/GetLanIPs 等），供 registry/nns 解析注册地址，自 v0.1.0 起发布。实测消费方 3 个仓 4 处 import（registry 2、nns 1、kitex 1）。导出签名自 v0.1.0 未变；历史变更全部是判定语义向文档收敛的修复：v0.13.1/0.13.2/0.13.5 IANA 特殊用途段补全、v0.14.2 GetLocalIP 拒绝回环/未指定 POD_IP、v0.15.0 IsPublicIP 单源 pkg/urlguard（golden 测试钉住逐段一致）、v0.22.0 F13 ServerIP 与 IsPublicIP 特殊段口径统一。判据面已定型。
+    since: v0.24.0
+    reason: IP 工具（GetPodIP/GetLocalIP/ServerIP/IsPublicIP/GetLanIPs 等），供 registry/nns 解析注册地址，自 v0.1.0 起发布。实测消费方 3 个仓 4 处 import（registry 2、nns 1、kitex 1）。导出签名自 v0.1.0 未变；历史变更全部是判定语义向文档收敛的修复：v0.13.1/0.13.2/0.13.5 IANA 特殊用途段补全、v0.14.2 GetLocalIP 拒绝回环/未指定 POD_IP、v0.15.0 IsPublicIP 单源 pkg/urlguard（golden 测试钉住逐段一致）、v0.22.0 F13 ServerIP 与 IsPublicIP 特殊段口径统一。v0.24.0 BREAKING：GetPodIP 改为 (string, error) 并删除 127.0.0.1 失败回退（fail-closed：失败打 ERROR 并上抛 error）；调用方须处理 error；判据面自此版重启。
   - pkg: transport
     level: Stable
     since: v0.7.0
