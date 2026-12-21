@@ -177,7 +177,7 @@ func TestGetLocalIPPODIPValidation(t *testing.T) {
 
 // TestGetLocalIPPODIPRejectsLoopbackAndUnspecified 回归（core#120）：POD_IP 的
 // 校验不能只判「是 IPv4」——127.0.0.1 / 0.0.0.0 形状合法但语义非法（回环地址
-// 不可被其他节点拨号，podIPFallback 对回环打 ERROR 级日志、注册侧 fail-closed
+// 不可被其他节点拨号，GetPodIP 失败返回 error、注册侧 fail-closed
 // 拒绝；0.0.0.0 是未指定地址），core#87 的判据（ParseIP + To4）把它们原样放行
 // 且零日志，与同文件口径相反。语义非法必须与形状非法同路：WARN 后回退网卡探测。
 // 断言三层：绝不原样返回 / 回退结果是非回环 IPv4 或走 errNoLocalIP 明确报错 /
@@ -231,10 +231,18 @@ func TestGetLocalIPPODIPRejectsLoopbackAndUnspecified(t *testing.T) {
 				t.Errorf("WARN 的 pod_ip 属性 = %q, want %q", v, bad)
 			}
 
-			// GetPodIP 是 uidgen/nacos/registry 的委托入口：同样不得静默放行
-			//（拿不到网卡地址时经 podIPFallback 返回 127.0.0.1 但必须有 ERROR）。
-			if got := GetPodIP(); got == bad && !strings.Contains(out, "level=ERROR") {
-				t.Errorf("GetPodIP() 静默返回了语义非法的 POD_IP %q（无 ERROR 级回退日志）", got)
+			// GetPodIP 是 registry/nns 的委托入口：不得返回语义非法 POD_IP；
+			// 成功时返回合法非回环 IPv4，失败时返回 error + 空串（fail-closed）。
+			gotIP, gerr := GetPodIP()
+			if gotIP == bad {
+				t.Errorf("GetPodIP() 返回了语义非法的 POD_IP %q", gotIP)
+			}
+			if gerr != nil {
+				if gotIP != "" {
+					t.Errorf("GetPodIP() 失败时 ip 应为空串，got %q", gotIP)
+				}
+			} else if p := net.ParseIP(gotIP); p == nil || p.To4() == nil || p.IsLoopback() || p.IsUnspecified() {
+				t.Errorf("GetPodIP() 成功时返回 %q，不是合法非回环 IPv4", gotIP)
 			}
 		})
 	}

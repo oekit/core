@@ -21,7 +21,7 @@ const DefaultReporterTimeout = time.Second
 // ReporterOutcome 是一次上报尝试的结果载荷（core#311）。
 //
 // 上报钩子自身 panic 是**可观测事件**（不是静默失败）：hook 是第三方监控
-// SDK 的代码，恰是最可能 panic 的地方。core 本包是零依赖契约包、没有日志
+// SDK 的代码，恰是最可能 panic 的地方。core/chain 是不含日志后端的契约包、没有日志
 // 后端可写（panic 被静默丢弃），而 middleware/chainmw 有 logx、要把这次
 // panic 记进日志 ⇒ panic 载荷必须**回传给调用方**，由调用方按自己的日志面
 // 处置。
@@ -70,13 +70,13 @@ type ReporterOutcome struct {
 // 代码（第三方监控 SDK、序列化 req 失败、并发 map 写入等）。
 // middleware/chainmw 的同名钩子早有 reportIsolated，本包这个原始实现漏了。
 //
-// 隔离后钩子自身的失败在本包**静默丢弃**（本包是零依赖的框架无关契约包，
-// 只依赖标准库，没有日志后端可写）；需要观测「reporter 自己也挂了」请改用
+// 隔离后钩子自身的失败在本包**静默丢弃**（本包是框架无关契约包，
+// 只依赖标准库与 pkg/errors（panic 载体单源），没有日志后端可写）；需要观测「reporter 自己也挂了」请改用
 // middleware/chainmw（它有 logx 可记 reporter_panic）或直接消费本函数回传
 // 的 ReporterOutcome。这里优先级明确：保住进程 > 记录钩子失败。
 //
-// 为什么本包用裸 goroutine 而非 concurrency/async：core/chain 是零依赖的
-// 框架无关契约包（只依赖标准库），不能引 concurrency；该 goroutine 自带
+// 为什么本包用裸 goroutine 而非 concurrency/async：core/chain 是框架无关
+// 契约包（只依赖标准库与 pkg/errors），不引 concurrency；该 goroutine 自带
 // recover，与同包 Timeout 的下游 goroutine 同一形态。
 func RunReporter(report func(), budget time.Duration) (completed bool, out ReporterOutcome) {
 	if report == nil {
@@ -135,7 +135,7 @@ func detachedReporterCtx(ctx context.Context) context.Context {
 //
 // component 只用于留痕时的日志字段（"chain.recovery" / "chain.timeout"）。
 //
-// 钩子自身 panic 的处置：本包是零依赖契约包、没有日志后端 ⇒ 按既有口径
+// 钩子自身 panic 的处置：本包无日志后端 ⇒ 按既有口径
 // 静默丢弃（见 RunReporter 的隔离说明）；有日志面的消费方
 // （middleware/chainmw）直接用 RunReporter 取 ReporterOutcome 自己记。
 func runReporter(ctx context.Context, component string, budget time.Duration, report func(context.Context)) {
@@ -155,7 +155,7 @@ func runReporter(ctx context.Context, component string, budget time.Duration, re
 // 挂起）完全不可见——与「reporter 自身 panic 被静默丢弃」不同，这里丢的是
 // **观测数据本身**，必须留痕。
 //
-// 走 stdlib slog（与本包 Timeout 的迟到 panic 默认出口同款：core/chain 是
+// 走 stdlib slog（与本包 Timeout 的迟到 panic 默认出口同款：core/chain 不引 logx
 // 零依赖的框架无关契约包，没有 logx 可写）。
 func logReporterTimeout(component string, budget time.Duration) {
 	slog.Default().With("component", component).Warn(

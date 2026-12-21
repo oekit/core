@@ -25,11 +25,11 @@
 
 | 包 | 级别 | since | 一句话 |
 |---|---|---|---|
-| `chain` | Stable | v0.7.0 | 框架无关中间件链（Handler/Middleware/Chain/Recovery/Timeout） |
+| `chain` | Stable | v0.24.0 | 框架无关中间件链（Handler/Middleware/Chain/Recovery/Timeout） |
 | `config` | Stable | v0.16.0 | YAML 加载 + struct tag 增强 + Overlay 合并 + Snapshot 热更 |
 | `governance` | Stable | v0.1.0 | kitex/hertz 共用治理 schema（Parse/Store/Lookup） |
-| `lifecycle` | Stable | v0.1.0 | App 契约 + Manager 优雅关停 + ReadyProbe |
-| `network` | Stable | v0.1.0 | IP 工具（GetPodIP/GetLocalIP/ServerIP/IsPublicIP） |
+| `lifecycle` | Stable | v0.24.0 | App 契约 + Manager 优雅关停 + ReadyProbe |
+| `network` | Stable | v0.24.0 | IP 工具（GetPodIP/GetLocalIP/ServerIP/IsPublicIP） |
 | `transport` | Stable | v0.7.0 | 协议无关传输上下文（Transporter/Header/MapHeader） |
 | `version` | Stable | v0.1.0 | ldflags 版本注入与 Metadata 查询 |
 | `internal/logkey` | Experimental | v0.15.1 | 仓内日志错误字段键名单源（Go internal 挡住外部引用） |
@@ -88,7 +88,7 @@ git tag --contains "$sha" --sort=v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$'
   ⇒ Stable。
 - **lifecycle**：4 个仓 / 38 处 import（bootstrap 29、kitex 5、hertz 3、
   nns 1），本仓最大消费面之一。v0.6.0 Manager 迁入为新增类型；v0.17.0
-  ReadyProbe、v0.18.0 ResourceAdderWithTimeout（可选接口，不扩 App）、
+  ReadyProbe、v0.18.0 ResourceAdderWithTimeout（可选接口，不扩 App；v0.24.0 已并入 App 并删除）、
   v0.20.0 AddInPhase 均为 additive；v0.14.1/v0.15.0 的关停语义与错误文案
   修复已完成公告。⇒ Stable。
 - **network**：3 个仓 / 4 处 import（registry 2、nns 1、kitex 1）。导出签名

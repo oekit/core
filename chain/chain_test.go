@@ -81,7 +81,7 @@ func TestRecoveryConvertsPanic(t *testing.T) {
 	if !errors.As(err, &pe) {
 		t.Fatalf("err = %v, want *PanicError", err)
 	}
-	if pe.Value != "boom" || !strings.Contains(pe.Stack, "goroutine") {
+	if pe.Value != "boom" || !strings.Contains(string(pe.Stack), "goroutine") {
 		t.Fatalf("PanicError = %+v", pe)
 	}
 	if reported.Value != "boom" {

@@ -4,7 +4,8 @@
 // go-kratos Handler 同形：一份中间件（recovery/timeout/访问日志等）即可在
 // hertz、kitex、nns-endpoint 各形态间经桥接复用。
 //
-// 本包为框架无关的底层契约包：只依赖标准库，不得 import 任何框架或 oekit 模块。
+// 本包为框架无关的底层契约包：只依赖标准库与 pkg/errors（PanicError 载体
+// 单源）；不得 import 任何框架或其他 oekit 模块（concurrency/logx 等）。
 //
 // 生命周期: Stable
 package chain

@@ -42,7 +42,7 @@ func TestRecovery_ComposedWithTimeout_CatchesPanic(t *testing.T) {
 	if pe.Value != "boom" {
 		t.Fatalf("PanicError.Value = %v，期望 boom", pe.Value)
 	}
-	if pe.Stack == "" {
+	if len(pe.Stack) == 0 {
 		t.Fatal("PanicError.Stack 应非空")
 	}
 	// 上报钩子也要被调用（Timeout 收编成错误后，Recovery 仍要上报）。
