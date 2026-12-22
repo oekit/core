@@ -1,3 +1,9 @@
+## [v0.25.0] — 2026-12-23
+
+- fix(config): ConfigWatcher Close/Start/Reload 生命周期串行化与 maxPending 锁内快照；Close 后 Start 拒绝启动
+fix(lifecycle): ReadyProbe 总预算约束拨号/重试/门等待，超时后不再调用 OnReady
+fix(governance): 尾随非法 JSON 保留原始错误链
+
 ## [v0.24.0] — 2026-12-22
 
 - BREAKING(lifecycle): AddResourceTimeout 并入 App 接口，删除 ResourceAdderWithTimeout 与 AddResourceWithTimeout 兼容回退（回退静默忽略逐资源预算）
