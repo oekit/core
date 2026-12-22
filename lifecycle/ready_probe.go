@@ -106,6 +106,10 @@ type ReadyProbe struct {
 	probeTimeout time.Duration // <0 禁用；0/未设置 = DefaultProbeTimeout
 	dialTimeout  time.Duration // 0/未设置 = DefaultDialTimeout（负数构造期拒绝）
 	retry        time.Duration // 0/未设置 = DefaultRetryInterval（负数构造期拒绝）
+
+	// dialContext 是未导出拨号注入缝（nil = 标准库 net.Dialer）。仅供同包
+	// 测试模拟慢拨号/预算耗尽等真实网络难以稳定复现的时序；生产路径不设置。
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NewReadyProbe 用默认时序（5s 总超时 / 500ms 单次 dial / 100ms 重试）构造
@@ -249,6 +253,14 @@ func (p *ReadyProbe) Run(ctx context.Context, req ProbeRequest) error {
 	if addr == "" {
 		// 无拨号目标：就绪门通过即视为就绪，直接回调（对称 hertz #131）——
 		// 仍受同一总超时与关停语义约束（见 waitGate / checkReadySignal）。
+		// 成功路径同样复核总预算：门恰好在 deadline 附近通过时不得再回调
+		// （core#deep-1223）。
+		if ctx.Err() != nil {
+			return ErrProbeAborted
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("ready probe timeout after %s: probe deadline exceeded before onReady (no dial target)", timeout)
+		}
 		return p.callOnReady(ctx, req, addr)
 	}
 	return p.dialLoop(ctx, req, deadline, network, addr, timeout)
@@ -299,6 +311,12 @@ func (p *ReadyProbe) waitGate(ctx context.Context, req ProbeRequest, deadline ti
 	if err := checkReadySignal(ctx, req.Exited, addr); err != nil {
 		return err
 	}
+	// deadline 已到（含 Started 已就绪的同一时刻）：不得再把门通过当成功
+	// 放行——成功分支此前不查总预算，超时后仍会继续 dial/OnReady
+	// （core#deep-1223）。
+	if !time.Now().Before(deadline) {
+		return gateTimeoutErr(timeout, addr)
+	}
 	if req.Started == nil {
 		// 无门 = 立即通过；上面的复核已覆盖 Exited/ctx 的到达窗口。
 		return nil
@@ -307,6 +325,12 @@ func (p *ReadyProbe) waitGate(ctx context.Context, req ProbeRequest, deadline ti
 	defer timer.Stop()
 	select {
 	case <-req.Started:
+		if ctx.Err() != nil {
+			return ErrProbeAborted
+		}
+		if !time.Now().Before(deadline) {
+			return gateTimeoutErr(timeout, addr)
+		}
 		return nil
 	case <-req.Exited:
 		if ctx.Err() != nil {
@@ -321,11 +345,17 @@ func (p *ReadyProbe) waitGate(ctx context.Context, req ProbeRequest, deadline ti
 		if ctx.Err() != nil {
 			return ErrProbeAborted
 		}
-		if addr == "" {
-			return fmt.Errorf("ready probe timeout after %s: server not started (no dial target)", timeout)
-		}
-		return fmt.Errorf("ready probe timeout after %s, addr=%s: server not started", timeout, addr)
+		return gateTimeoutErr(timeout, addr)
 	}
+}
+
+// gateTimeoutErr 是等就绪门超时的统一错误构造（无拨号目标点名 no dial target，
+// 有地址时带 addr）。
+func gateTimeoutErr(timeout time.Duration, addr string) error {
+	if addr == "" {
+		return fmt.Errorf("ready probe timeout after %s: server not started (no dial target)", timeout)
+	}
+	return fmt.Errorf("ready probe timeout after %s, addr=%s: server not started", timeout, addr)
 }
 
 // dialLoop 循环 TCP dial 探活目标，可建连并通过退出复核后执行就绪回调。
@@ -339,9 +369,20 @@ func (p *ReadyProbe) waitGate(ctx context.Context, req ProbeRequest, deadline ti
 //   - 单次 dial 受 DialTimeout 约束，失败按 RetryInterval 重试，直到总超时；
 //     上报的超时错误保留最后一次 dial 错误（%w）。
 func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline time.Time, network, addr string, timeout time.Duration) error {
-	dialer := net.Dialer{Timeout: p.dialTimeoutValue()}
+	// 总预算以 context deadline 约束 DialContext：单次 DialTimeout 之外，
+	// 慢拨号（黑洞地址/丢包）也不能越过探活总超时（core#deep-1223）。
+	probeCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	dial := p.dialContext
+	if dial == nil {
+		dialer := &net.Dialer{Timeout: p.dialTimeoutValue()}
+		dial = dialer.DialContext
+	}
+
+	var lastErr error
 	for {
-		conn, err := dialer.DialContext(ctx, network, addr)
+		conn, err := dial(probeCtx, network, addr)
 		if err == nil {
 			_ = conn.Close()
 			if req.Exited != nil {
@@ -356,19 +397,46 @@ func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline ti
 				// （#48；kitex 侧原有守则，hertz 侧同样受益）。
 				return ErrProbeAborted
 			}
+			// 成功路径也要复核总预算：拨号在 deadline 之后才成功（或恰好
+			// 跨过 deadline）不得再回调 OnReady（core#deep-1223）。
+			if !time.Now().Before(deadline) {
+				return fmt.Errorf("ready probe timeout after %s, addr=%s: probe deadline exceeded before onReady", timeout, addr)
+			}
 			return p.callOnReady(ctx, req, addr)
 		}
 		// 关停优先于超时：ctx 已取消 ⇒ 探活被正常关停打断，不是启动失败（#48）。
 		if ctx.Err() != nil {
 			return ErrProbeAborted
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("ready probe timeout after %s, addr=%s: %w", timeout, addr, err)
+		// 保留最后一次真实 dial 错误：总预算耗尽时 DialContext 会立即返回
+		// context.DeadlineExceeded，若此前已有 dial 失败，超时错误链（%w）
+		// 仍应指向真正的 dial 根因（与既有「上报最后一次 dial 错误」契约一致）。
+		if lastErr == nil || probeCtx.Err() == nil {
+			lastErr = err
 		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("ready probe timeout after %s, addr=%s: %w", timeout, addr, lastErr)
+		}
+		// 重试等待同样受剩余预算约束：retry 很长（或剩余预算很短）时不得
+		// 在 deadline 之后继续睡（core#deep-1223）。
+		timer := time.NewTimer(p.retryInterval())
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ErrProbeAborted
-		case <-time.After(p.retryInterval()):
+		case <-probeCtx.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				return ErrProbeAborted
+			}
+			return fmt.Errorf("ready probe timeout after %s, addr=%s: %w", timeout, addr, lastErr)
+		case <-timer.C:
+			if ctx.Err() != nil {
+				return ErrProbeAborted
+			}
+			if !time.Now().Before(deadline) {
+				return fmt.Errorf("ready probe timeout after %s, addr=%s: %w", timeout, addr, lastErr)
+			}
 		}
 	}
 }

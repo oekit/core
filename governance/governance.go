@@ -126,9 +126,19 @@ func Parse(data []byte) (*Config, error) {
 	}
 	// Decoder.Decode 只消费第一个 JSON 值；补一次 EOF 探测，保持历史
 	// json.Unmarshal「整段必须是单一 JSON 值」的严格口径（尾随垃圾拒载）。
+	//
+	// 用 errors.Is(err, io.EOF) 判定正常结束；尾随非法 JSON 时 Decode 返回
+	// *json.SyntaxError 等原始错误，必须经双 %w 挂回错误链（core#118 同口径，
+	// core#deep-1223）——此前丢弃 err 只报「尾随数据」，errors.As 无法分流
+	// 「语法损坏 vs 尾随合法 JSON 值」。
 	var extra json.RawMessage
-	if err := dec.Decode(&extra); err != io.EOF {
+	switch err := dec.Decode(&extra); {
+	case errors.Is(err, io.EOF):
+		// 正常结束：首个 JSON 值之后只有空白。
+	case err == nil:
 		return nil, fmt.Errorf("%w: unexpected trailing data after governance config", ErrInvalidConfig)
+	default:
+		return nil, fmt.Errorf("%w: unexpected trailing data after governance config: %w", ErrInvalidConfig, err)
 	}
 	if cfg.Version == 0 {
 		cfg.Version = configSchemaVersion
