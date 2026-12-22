@@ -82,6 +82,11 @@ type ConfigWatcher[T any] struct {
 	// 且 dispatchLoop 永不退出——关停后到达的配置变更仍会跑 Reload →
 	// onChange → 消费方拿**已关闭的资源**做重建（core#312）。
 	cancelWatch context.CancelFunc
+	// lifeMu 串行化生命周期字段迁移（cancelWatch / Start 与 Close 的
+	// closed 检查）：Start 在锁内检查 closed 并登记 cancelWatch，Close 在同一
+	// 把锁内置位 closed 并取走 cancelWatch——此前 cancelWatch 无保护，并发
+	// Start/Close 既会数据竞争，Close 也可能错过刚建立的订阅（core#deep-1223）。
+	lifeMu sync.Mutex
 	// closed 在 Close 后置位：watch 回调与 Reload 据此拒绝再入队（关停后
 	// 不再投递）。
 	closed atomic.Bool
@@ -181,17 +186,29 @@ func (w *ConfigWatcher[T]) CoalescedCount() int64 {
 // ctx 取消不影响其语义（排空是丢弃，不是等待完成）。
 func (w *ConfigWatcher[T]) Close(ctx context.Context) error {
 	w.closeOnce.Do(func() {
+		// 生命周期字段在 lifeMu 内迁移：与 Start 的「检查 closed + 登记
+		// cancelWatch」互斥——Close 不会错过刚建立的订阅，cancelWatch 的
+		// 读写也不再竞争（core#deep-1223）。
+		w.lifeMu.Lock()
 		w.closed.Store(true)
+		cancelWatch := w.cancelWatch
+		w.cancelWatch = nil
+		w.lifeMu.Unlock()
 		// 取消源订阅：ConfigSource 契约「ctx 取消时停止监听」。
-		if w.cancelWatch != nil {
-			w.cancelWatch()
+		if cancelWatch != nil {
+			cancelWatch()
 		}
-		// 停 dispatchLoop：置位 closed 后广播，唤醒可能正阻塞在
-		// pendingCond.Wait 上的 dispatch goroutine，让它看到 closed 并退出。
+		// 与 Reload 的 Swap+入队串行（锁序 dispatchMu → pendingMu，与
+		// Reload 一致）：置位 closed 后等正在进行的 Reload 收尾，再清空
+		// pending 并广播——Close 返回后不会再有任何已放行的 Reload 把新配置
+		// Swap 进来；广播在 pendingMu 内唤醒可能正阻塞在 pendingCond.Wait 上
+		// 的 dispatch goroutine，让它看到 closed 并退出（core#deep-1223）。
+		w.dispatchMu.Lock()
 		w.pendingMu.Lock()
 		w.pending = nil
-		w.pendingMu.Unlock()
 		w.pendingCond.Broadcast()
+		w.pendingMu.Unlock()
+		w.dispatchMu.Unlock()
 	})
 	return nil
 }
@@ -261,18 +278,37 @@ func (w *ConfigWatcher[T]) Start(ctx context.Context) error {
 	if w.started {
 		return w.startErr
 	}
-	w.started = true
 
 	// 先订阅：Watch 返回后到达的变更必有回调。回调在首载完成前阻塞
 	// （ready 门控），保证「回调读到的内容不早于首快照应用」。
 	ready := make(chan struct{})
+
+	// 「检查 closed + 登记取消函数」在 lifeMu 内与 Close 互斥
+	// （core#deep-1223）：已关闭的 watcher 拒绝 Start，不再建立源订阅；
+	// 并发 Close 要么先置 closed 导致本次 Start 被拒，要么拿到刚登记的
+	// cancelWatch 取消订阅——不存在关闭后仍活着的新订阅。
+	w.lifeMu.Lock()
+	if w.closed.Load() {
+		w.lifeMu.Unlock()
+		return pkgerrors.New("config watcher: closed; start rejected")
+	}
 	// 订阅用**派生 ctx**（core#312）：Close 需要能取消订阅，而调用方传的
 	// ctx 归调用方所有（生命周期不由 watcher 决定）。派生 ctx 的 cancel
-	// 存进 cancelWatch，Close 时调用 ⇒ 源停止监听。
+	// 存进 cancelWatch，Close 时调用 ⇒ 源停止监听。该 ctx 同时是订阅的
+	// 生命周期 ctx：Close 或调用方 ctx 取消都会统一终止（回调门控也监听它）。
 	watchCtx, cancelWatch := context.WithCancel(ctx) //nolint:gosec // G118 误报：cancel 存入 w.cancelWatch，由 Close 的 closeOnce 调用（见 Close 的 cancelWatch 调用点）
 	w.cancelWatch = cancelWatch
+	w.lifeMu.Unlock()
+
+	w.started = true
 	w.source.Watch(watchCtx, func() {
-		<-ready
+		// 首载完成（ready 关闭）或生命周期 ctx 取消（Close / 调用方 ctx）
+		// 任一发生即离开门控：Close 后不再等待首载，也不触发重载。
+		select {
+		case <-ready:
+		case <-watchCtx.Done():
+			return
+		}
 		// 关停后不再触发重载（core#312）：Close 之后到达的变更不得再惊动
 		// 消费方（此刻消费方的资源可能已关闭）。
 		if w.closed.Load() {
@@ -363,6 +399,15 @@ func (w *ConfigWatcher[T]) Reload() error {
 
 	w.dispatchMu.Lock()
 
+	// Swap 前复核 closed（core#deep-1223）：Close 在同一把 dispatchMu 上
+	// 清空 pending 后才返回，因此锁内看到 closed=true 就拒绝携带新配置
+	// ——Close 之后不会再有 Swap / 入队；这条也覆盖「Reload 读/解析期间
+	// Close 已返回」的窗口（入口那次检查只是快路径，挡不住该窗口）。
+	if w.closed.Load() {
+		w.dispatchMu.Unlock()
+		return pkgerrors.New("config watcher: closed; reload rejected")
+	}
+
 	// 代次校验：解析期间已有更新（代号更大）的重载应用过 ⇒ 本次读到的是
 	// 旧内容，Swap 只会把旧值盖到新值之上。丢弃（返回 nil——重载这件事
 	// 已经由代号更新的那次完成，迟到方没有可报告的失败）。
@@ -378,13 +423,16 @@ func (w *ConfigWatcher[T]) Reload() error {
 	// 执行在 dispatch goroutine 上（锁外）——core#137。
 	var fn func(old, new *T)
 	coalesced := 0
+	maxPending := 0
 	w.mu.Lock()
 	fn = w.onChange
 	w.mu.Unlock()
 	if fn != nil && oldCfg != nil {
 		w.pendingMu.Lock()
 		if w.closed.Load() {
-			// 关停后不再投递（core#312）：pending 一律丢弃。
+			// 关停后不再投递（core#312）：pending 一律丢弃。Close 在置位
+			// closed 后等待 dispatchMu，这里放行的 Reload 只在 close 返回前
+			// 完成 Swap，事件本身丢弃（core#deep-1223）。
 			w.pendingMu.Unlock()
 			w.dispatchMu.Unlock()
 			return nil
@@ -403,7 +451,11 @@ func (w *ConfigWatcher[T]) Reload() error {
 		// + 高频源（运维连续保存、多子源 OverlaySource 扇入叠加）时，入队
 		// 速率可持续高于投递速率 ⇒ 无界队列 + 每条两份 *T 快照 ⇒ 进程内存
 		// 按事件数线性涨，且**无任何告警点**（core#312）。
-		if len(w.pending) > w.maxPending {
+		//
+		// maxPending 必须在锁内取局部快照（core#deep-1223）：SetMaxPending
+		// 并发写 w.maxPending 时，解锁后的日志读字段是数据竞争。
+		maxPending = w.maxPending
+		if len(w.pending) > maxPending {
 			n := len(w.pending)
 			w.pending[n-2].nw = w.pending[n-1].nw
 			w.pending = w.pending[:n-1]
@@ -415,7 +467,7 @@ func (w *ConfigWatcher[T]) Reload() error {
 		if coalesced > 0 {
 			w.logger().Warn("config onChange queue coalesced (backpressure)",
 				"queue_len", coalesced-1,
-				"max_pending", w.maxPending,
+				"max_pending", maxPending,
 				"coalesced_total", w.coalescedCount.Load(),
 			)
 		}

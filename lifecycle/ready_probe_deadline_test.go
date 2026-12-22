@@ -1,0 +1,163 @@
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestReadyProbe_SlowDialBoundedByTotalTimeout 慢拨号（总预算 < 单次 DialTimeout）
+// 必须被总 deadline 截断：DialContext 收到带 deadline 的 ctx，Run 在预算附近
+// 返回超时错误且不回调 OnReady（core#deep-1223）。
+func TestReadyProbe_SlowDialBoundedByTotalTimeout(t *testing.T) {
+	const budget = 80 * time.Millisecond
+	p := NewReadyProbe(
+		WithProbeTimeout(budget),
+		WithDialTimeout(10*time.Second),
+		WithRetryInterval(time.Minute),
+	)
+
+	var observedDeadline time.Time
+	p.dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dl, ok := ctx.Deadline(); ok {
+			observedDeadline = dl
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	readyCalled := false
+
+	start := time.Now()
+	err := p.Run(context.Background(), ProbeRequest{
+		Target:  staticTarget("tcp", "10.0.0.1:9", nil),
+		OnReady: func(context.Context) { readyCalled = true },
+	})
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("慢拨号越过总预算后 Run err = nil, want 超时错误")
+	}
+	if errors.Is(err, ErrProbeAborted) {
+		t.Errorf("预算超时被误标为 ErrProbeAborted: %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("超时错误链应保留拨号被 deadline 截断的根因: %v", err)
+	}
+	if !strings.Contains(err.Error(), "timeout") {
+		t.Errorf("错误应说明 timeout: %v", err)
+	}
+	if readyCalled {
+		t.Error("总预算耗尽不得回调 OnReady")
+	}
+	if elapsed > time.Second {
+		t.Errorf("慢拨号未被总超时约束: elapsed=%s（预算 %s）", elapsed, budget)
+	}
+	if observedDeadline.IsZero() {
+		t.Fatal("DialContext 未收到带 deadline 的 ctx")
+	}
+	if observedDeadline.After(start.Add(500 * time.Millisecond)) {
+		t.Errorf("DialContext 的 deadline 未对齐探活总预算: %v（start=%v）", observedDeadline, start)
+	}
+}
+
+// TestReadyProbe_SuccessPathAfterDeadline 拨号在 deadline 之后才成功：即使
+// 连接可用，成功路径也必须复核总预算——不得再回调 OnReady（core#deep-1223）。
+func TestReadyProbe_SuccessPathAfterDeadline(t *testing.T) {
+	p := NewReadyProbe(
+		WithProbeTimeout(40*time.Millisecond),
+		WithDialTimeout(5*time.Second),
+	)
+	p.dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		<-ctx.Done()
+		c1, c2 := net.Pipe()
+		_ = c2.Close()
+		return c1, nil
+	}
+	readyCalled := false
+
+	start := time.Now()
+	err := p.Run(context.Background(), ProbeRequest{
+		Target:  staticTarget("tcp", "127.0.0.1:9", nil),
+		OnReady: func(context.Context) { readyCalled = true },
+	})
+	elapsed := time.Since(start)
+
+	if err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("deadline 后成功拨号 Run err = %v, want timeout 错误", err)
+	}
+	if readyCalled {
+		t.Error("越过总预算的成功路径不得回调 OnReady")
+	}
+	if elapsed > time.Second {
+		t.Errorf("成功路径未受总超时约束: elapsed=%s", elapsed)
+	}
+}
+
+// TestReadyProbe_RetryWaitBoundedByTotalTimeout 重试间隔远大于总预算时，
+// 等待阶段也必须被 deadline 截断并保留最后一次 dial 错误（core#deep-1223）。
+func TestReadyProbe_RetryWaitBoundedByTotalTimeout(t *testing.T) {
+	dialErr := errors.New("dial failed (test seam)")
+	p := NewReadyProbe(
+		WithProbeTimeout(60*time.Millisecond),
+		WithRetryInterval(10*time.Second),
+	)
+	p.dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return nil, dialErr
+	}
+	readyCalled := false
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		done <- p.Run(context.Background(), ProbeRequest{
+			Target:  staticTarget("tcp", "127.0.0.1:9", nil),
+			OnReady: func(context.Context) { readyCalled = true },
+		})
+	}()
+
+	select {
+	case err := <-done:
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("Run err = nil, want 超时错误")
+		}
+		if errors.Is(err, ErrProbeAborted) {
+			t.Errorf("超时错误被误标为 ErrProbeAborted: %v", err)
+		}
+		if !strings.Contains(err.Error(), "timeout") {
+			t.Errorf("错误应说明 timeout: %v", err)
+		}
+		if !errors.Is(err, dialErr) {
+			t.Errorf("超时错误链丢失最后一次 dial 错误（%%w）: %v", err)
+		}
+		if readyCalled {
+			t.Error("超时不得回调 OnReady")
+		}
+		if elapsed > 2*time.Second {
+			t.Errorf("重试等待未被总超时约束: elapsed=%s（预算 60ms）", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("探活总超时未约束重试等待（retry=10s 阻塞超过预算）")
+	}
+}
+
+// TestReadyProbe_WaitGateStartedAfterDeadline Started 在 deadline 之后
+// （或已到达时）关闭：成功分支必须复核 deadline，不得把门通过当成功放行
+// （core#deep-1223）。
+func TestReadyProbe_WaitGateStartedAfterDeadline(t *testing.T) {
+	p := NewReadyProbe(WithProbeTimeout(50 * time.Millisecond))
+	pastDeadline := time.Now().Add(-time.Millisecond)
+
+	err := p.waitGate(context.Background(), ProbeRequest{Started: closedChan()}, pastDeadline, "127.0.0.1:9", 50*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "server not started") {
+		t.Fatalf("Started 已就绪但 deadline 已过: err = %v, want server not started 超时", err)
+	}
+
+	err = p.waitGate(context.Background(), ProbeRequest{Started: closedChan()}, pastDeadline, "", 50*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "no dial target") {
+		t.Fatalf("无拨号目标 Started 已就绪但 deadline 已过: err = %v, want no dial target 超时", err)
+	}
+}
