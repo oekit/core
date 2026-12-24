@@ -107,6 +107,11 @@ type Config struct {
 //
 // F14：解码开启 DisallowUnknownFields——字段拼错（timeoutms/backoffms）不再
 // 静默落零值让治理策略失效；version 缺省补 1，未知版本由 Validate 拒载。
+//
+// json/v2（GOEXPERIMENT=jsonv2）兼容性已验证（2026-12-24）：v1 API 在实验
+// 模式下经兼容垫片合成 v1 错误形状，*json.SyntaxError / *json.UnmarshalTypeError
+// 的 errors.As 分流面与错误文案在默认/jsonv2 两模式逐例一致，governance
+// 测试套件双模式全绿——消费方按本函数文档的错误链分流不受 jsonv2 迁移影响。
 func Parse(data []byte) (*Config, error) {
 	cfg := &Config{}
 	dec := json.NewDecoder(bytes.NewReader(data))
