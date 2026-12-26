@@ -1,3 +1,7 @@
+## [v0.25.2] — 2026-12-26
+
+- 修复探活超时错误链竞态：deadline 截断产生的 i/o timeout 不再覆盖真实 dial 根因（主干 CI 实跑红修复）
+
 ## [v0.25.1] — 2026-12-26
 
 - 修复 lifecycle 探活首拨被总超时截断时错误链丢失/误带 i/o timeout 的偶发失败；config 占位符展开补齐前导引号与流集合指示符拒载并跳过 YAML 注释占位符，env 前缀判据与最终名规则统一；governance 拒载顶层 null 模板；network 的 POD_IP/网卡/ServerIPString 统一拦截链路本地与组播地址（#371 #372 #373 #374 #375 #376）
