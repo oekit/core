@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -141,6 +142,70 @@ func TestReadyProbe_RetryWaitBoundedByTotalTimeout(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("探活总超时未约束重试等待（retry=10s 阻塞超过预算）")
+	}
+}
+
+// TestReadyProbe_DeadlineCutFirstDialIsNotLastDialErr 回归 core#371：
+// 首拨被 probeCtx 的 deadline 截断（dial 返回的是 deadline 造成的 i/o timeout，
+// 不是真实连接失败）时，它不得被记成「最后一次真实 dial 错误」——超时错误链
+// 应退回 context.DeadlineExceeded，不能把 i/o timeout 伪装成 dial 根因。
+func TestReadyProbe_DeadlineCutFirstDialIsNotLastDialErr(t *testing.T) {
+	const fakeIOTimeout = "dial tcp 127.0.0.1:1: i/o timeout"
+	p := NewReadyProbe(
+		WithProbeTimeout(40*time.Millisecond),
+		WithRetryInterval(10*time.Second),
+	)
+	p.dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, errors.New(fakeIOTimeout)
+	}
+
+	err := p.Run(context.Background(), ProbeRequest{
+		Target: staticTarget("tcp", "127.0.0.1:1", nil),
+	})
+	if err == nil {
+		t.Fatal("Run err = nil, want 探活超时错误")
+	}
+	if errors.Is(err, ErrProbeAborted) {
+		t.Errorf("超时错误被误标为 ErrProbeAborted: %v", err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) == false {
+		t.Errorf("一次真实 dial 错误都没拿到时超时错误链应退回 context.DeadlineExceeded: %v", err)
+	}
+	if strings.Contains(err.Error(), "i/o timeout") {
+		t.Errorf("被 deadline 截断的 dial 错误不得充当 lastErr（core#371 回归）: %v", err)
+	}
+}
+
+// TestReadyProbe_TimeoutKeepsRealDialErrorOverDeadlineCut 契约对照（core#371）：
+// 已有一次真实 dial 失败后，后续 dial 被 deadline 截断（返回 DeadlineExceeded）
+// 不得覆盖 lastErr——超时错误链仍保留真实根因（ECONNREFUSED 可 Is 直达）。
+func TestReadyProbe_TimeoutKeepsRealDialErrorOverDeadlineCut(t *testing.T) {
+	p := NewReadyProbe(
+		WithProbeTimeout(40*time.Millisecond),
+		WithRetryInterval(time.Millisecond),
+	)
+	calls := 0
+	p.dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		calls++
+		if calls == 1 {
+			return nil, syscall.ECONNREFUSED
+		}
+		<-ctx.Done()
+		return nil, context.DeadlineExceeded
+	}
+
+	err := p.Run(context.Background(), ProbeRequest{
+		Target: staticTarget("tcp", "127.0.0.1:1", nil),
+	})
+	if err == nil {
+		t.Fatal("Run err = nil, want 探活超时错误")
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("超时错误链丢失最后一次真实 dial 根因（%%w）: %v", err)
+	}
+	if !strings.Contains(err.Error(), "timeout") {
+		t.Errorf("错误应说明 timeout: %v", err)
 	}
 }
 

@@ -34,6 +34,13 @@ func TestExpandEnv_RejectsYAMLCorruptingValues(t *testing.T) {
 		{"leading tab", "\tsecret", "leading whitespace"},
 		{"line break", "a\nb", "a line break"},
 		{"carriage return", "a\rb", "a line break"},
+		// core#372：前导引号（成对闭合时 YAML 剥引号 / '' 变空串）与前导
+		// 流集合指示符（字符串被重释成列表或映射）同属静默改写面。
+		{"leading double quote", `"abc"`, "a leading quote"},
+		{"leading single quote pair", `''`, "a leading quote"},
+		{"leading single quoted value", `'abc'`, "a leading quote"},
+		{"leading flow sequence", `["a","b"]`, "a leading flow collection indicator"},
+		{"leading flow mapping", `{"a":1}`, "a leading flow collection indicator"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -145,8 +145,11 @@ func TestReadyProbe_TimeoutOnRefusedPort(t *testing.T) {
 	addr := probeRefusedAddr(t)
 	readyCalled := false
 
+	// 总预算给足余量（200ms）：50ms 对并行 CI 偏紧，首拨常被调度抖动跨过
+	// deadline 而拿不到真实 dial 错误（core#371 的 flake 现场）。
+	const budget = 200 * time.Millisecond
 	p := NewReadyProbe(
-		WithProbeTimeout(50*time.Millisecond),
+		WithProbeTimeout(budget),
 		WithRetryInterval(2*time.Millisecond),
 	)
 	start := time.Now()
@@ -166,7 +169,17 @@ func TestReadyProbe_TimeoutOnRefusedPort(t *testing.T) {
 		t.Errorf("超时错误被误标为 ErrProbeDisabled: %v", err)
 	}
 	if !errors.Is(err, syscall.ECONNREFUSED) {
-		t.Errorf("超时错误链丢失最后一次 dial 根因（%%w）: %v", err)
+		// 「连一次真实 dial 都没完成」的形态（首拨被调度抖动跨过 deadline）：
+		// 拿不到 ECONNREFUSED 是物理事实，不得强求；此时错误链只能落到
+		// context.DeadlineExceeded，绝不能是被 deadline 截断的 i/o timeout
+		// （core#371）。有真实 dial 错误的确定性回归见
+		// TestReadyProbe_DeadlineCutFirstDialIsNotLastDialErr 与
+		// TestReadyProbe_TimeoutKeepsRealDialErrorOverDeadlineCut。
+		if !errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "i/o timeout") {
+			t.Errorf("超时错误链丢失最后一次 dial 根因（%%w）且未退回 DeadlineExceeded: %v", err)
+		} else {
+			t.Logf("本次未完成任何真实 dial（调度抖动），错误链为 DeadlineExceeded: %v", err)
+		}
 	}
 	if !strings.Contains(err.Error(), "timeout") || !strings.Contains(err.Error(), addr) {
 		t.Errorf("超时错误应含 timeout 与 addr，实际: %v", err)
@@ -175,7 +188,7 @@ func TestReadyProbe_TimeoutOnRefusedPort(t *testing.T) {
 		t.Error("探活超时不得回调 OnReady")
 	}
 	if elapsed > 2*time.Second {
-		t.Errorf("探活超时未受总预算约束: elapsed=%s（预算 50ms）", elapsed)
+		t.Errorf("探活超时未受总预算约束: elapsed=%s（预算 %s）", elapsed, budget)
 	}
 }
 
