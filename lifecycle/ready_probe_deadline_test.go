@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -206,6 +207,68 @@ func TestReadyProbe_TimeoutKeepsRealDialErrorOverDeadlineCut(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "timeout") {
 		t.Errorf("错误应说明 timeout: %v", err)
+	}
+}
+
+// deadlineCutTimeoutErr 模拟 net.Dialer 在总 deadline 到期瞬间返回的
+// i/o timeout（net.timeoutError 同款：errors.Is(…, context.DeadlineExceeded) 为真）。
+type deadlineCutTimeoutErr struct{}
+
+func (deadlineCutTimeoutErr) Error() string   { return "dial tcp 127.0.0.1:1: i/o timeout" }
+func (deadlineCutTimeoutErr) Timeout() bool   { return true }
+func (deadlineCutTimeoutErr) Temporary() bool { return true }
+func (deadlineCutTimeoutErr) Is(target error) bool {
+	return target == context.DeadlineExceeded
+}
+
+// TestReadyProbe_DeadlineCutTimeoutErrDoesNotOverwriteRealDialErr 回归：
+// net.Dialer 的 fd 内部 deadline 与 probeCtx 的 timer 同刻到期时，dial 可能先
+// 返回 i/o timeout 而此刻 probeCtx.Err() 仍为 nil（不是「已取消」判定能挡住
+// 的窗口）。该 i/o timeout 属于 deadline 截断产物，不得覆盖此前已记录的真实
+// dial 根因（ECONNREFUSED）——否则超时错误链退化成 i/o timeout，消费方按
+// errors.Is(…, ECONNREFUSED) 归因失败（2026-12-26 主干 CI 实红现场，fixture 为
+// TestReadyProbe_TimeoutOnRefusedPort）。
+func TestReadyProbe_DeadlineCutTimeoutErrDoesNotOverwriteRealDialErr(t *testing.T) {
+	cases := []struct {
+		name   string
+		cutErr error
+	}{
+		// net.timeoutError 同款（errors.Is 匹配 context.DeadlineExceeded）。
+		{"context.DeadlineExceeded 类", deadlineCutTimeoutErr{}},
+		// net.Dialer 给 fd 设内部 deadline 时 poll 返回的形态（errors.Is 只匹配
+		// os.ErrDeadlineExceeded，不匹配 context.DeadlineExceeded）。
+		{"os.ErrDeadlineExceeded 类", &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewReadyProbe(
+				WithProbeTimeout(40*time.Millisecond),
+				WithRetryInterval(time.Millisecond),
+			)
+			calls := 0
+			p.dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				calls++
+				if calls == 1 {
+					return nil, syscall.ECONNREFUSED
+				}
+				// 不等待 ctx.Done()：模拟 fd deadline 先于 ctx timer 到期，
+				// 返回时 probeCtx.Err() 仍为 nil 的窗口。
+				return nil, tc.cutErr
+			}
+
+			err := p.Run(context.Background(), ProbeRequest{
+				Target: staticTarget("tcp", "127.0.0.1:1", nil),
+			})
+			if err == nil {
+				t.Fatal("Run err = nil, want 探活超时错误")
+			}
+			if !errors.Is(err, syscall.ECONNREFUSED) {
+				t.Errorf("超时错误链丢失最后一次真实 dial 根因（%%w）: %v", err)
+			}
+			if strings.Contains(err.Error(), "i/o timeout") {
+				t.Errorf("deadline 截断产生的 i/o timeout 不得覆盖真实 dial 根因: %v", err)
+			}
+		})
 	}
 }
 

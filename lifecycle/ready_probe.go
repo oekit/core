@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 
 	"github.com/oekit/pkg/contextx"
@@ -412,11 +413,17 @@ func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline ti
 		}
 		// 只记录**真实** dial 错误：总预算耗尽后 DialContext 会立即返回
 		// context.DeadlineExceeded，首拨也可能被 probeCtx 的 deadline 截断而
-		// 返回 i/o timeout——两者都是「被我们自己的 deadline 截断」的产物，
-		// 不是 dial 根因，不得充当 lastErr（core#371）。若此前已有真实 dial
-		// 失败，超时错误链（%w）仍指向真正的 dial 根因（与既有「上报最后
-		// 一次 dial 错误」契约一致）。
-		if probeCtx.Err() == nil {
+		// 返回 i/o timeout（*net.OpError 包装 net.timeoutError，其 Is 对
+		// context.DeadlineExceeded 为真）——两者都是「被我们自己的 deadline
+		// 截断」的产物，不是 dial 根因，不得充当 lastErr（core#371）。
+		// ⚠️ 仅凭 probeCtx.Err() == nil 判不出后者：net.Dialer 给 fd 设的
+		// 内部 deadline 与 probeCtx 的 timer 同刻到期，fd 侧 poll 可能先返回
+		// i/o timeout，此刻 probeCtx.Err() 仍为 nil ⇒ 会把此前已记录的真实
+		// ECONNREFUSED 覆盖掉，超时错误链退化成 i/o timeout（2026-12-26 主干
+		// CI 实红现场）⇒ 必须同时按错误身份排除 DeadlineExceeded 类错误。
+		// 若此前已有真实 dial 失败，超时错误链（%w）仍指向真正的 dial 根因
+		// （与既有「上报最后一次 dial 错误」契约一致）。
+		if probeCtx.Err() == nil && !isBudgetCutErr(err) {
 			lastErr = err
 		}
 		if !time.Now().Before(deadline) {
@@ -444,6 +451,16 @@ func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline ti
 			}
 		}
 	}
+}
+
+// isBudgetCutErr 报告 err 是否属于「被探活总预算 deadline 截断」的产物：
+// net.Dialer 在 deadline 到期时可能返回三种形态——context.DeadlineExceeded
+// （直接）、net.timeoutError（errors.Is 匹配 context.DeadlineExceeded）、
+// *net.OpError 包装的 poll.ErrDeadlineExceeded（errors.Is 匹配
+// os.ErrDeadlineExceeded）——三者都是 deadline 造成的 i/o timeout，
+// 不是真实 dial 根因，不得充当 lastErr。
+func isBudgetCutErr(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // probeTimeoutErr 构造探活总预算耗尽的错误。有真实 dial 错误时经 %w 保留
