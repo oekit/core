@@ -1,3 +1,9 @@
+## [v0.25.1] — 2026-12-26
+
+- 修复 lifecycle 探活首拨被总超时截断时错误链丢失/误带 i/o timeout 的偶发失败；config 占位符展开补齐前导引号与流集合指示符拒载并跳过 YAML 注释占位符，env 前缀判据与最终名规则统一；governance 拒载顶层 null 模板；network 的 POD_IP/网卡/ServerIPString 统一拦截链路本地与组播地址（#371 #372 #373 #374 #375 #376）
+
+关联问题单：core#371、core#372、core#373、core#374、core#375、core#376。
+
 ## [v0.25.0] — 2026-12-23
 
 - fix(config): ConfigWatcher Close/Start/Reload 生命周期串行化与 maxPending 锁内快照；Close 后 Start 拒绝启动
