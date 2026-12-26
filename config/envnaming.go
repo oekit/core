@@ -47,9 +47,11 @@ type EnvNaming struct {
 	Overrides map[string]string
 }
 
-// envPrefixPattern 限定前缀只能含变量名字符——前缀会被拼进最终变量名，
-// 含 `-` / `.` / 空格等字符会让 os.LookupEnv 永远 miss（静默失效）。
-var envPrefixPattern = regexp.MustCompile(`^[A-Za-z0-9_]*$`)
+// envPrefixPattern 限定前缀只能是合法变量名（与最终名 envNamePattern 同式，
+// core#376）——前缀会被拼进最终变量名：含 `-` / `.` / 空格或数字开头都会让
+// 派生名（如 1PB_PORT）不是合法变量名 / 让 os.LookupEnv 永远 miss（静默失效）。
+// 判据与 validateEnvField 的最终名检查统一，错误才能在前缀分支定位到前缀。
+var envPrefixPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // WithEnvNaming 给单独调用 ApplyEnv / ValidateTags / ApplyEnvOverlay 的场景
 // 传命名策略（LoadOption 层的 WithEnvPrefix / WithEnvOverrides 是它的语法糖）。
@@ -210,7 +212,7 @@ func derivedPathEnvName(yamlPath string) string {
 // 所以在 ValidateTags 阶段 fail-closed，而不是等到运行期才发现「配了没生效」。
 func checkEnvNaming(n EnvNaming) error {
 	if n.Prefix != "" && !envPrefixPattern.MatchString(n.Prefix) {
-		return pkgerrors.Newf("env prefix %q contains invalid characters (only [A-Za-z0-9_] allowed)", n.Prefix)
+		return pkgerrors.Newf("env prefix %q contains invalid characters (must match [A-Za-z_][A-Za-z0-9_]*)", n.Prefix)
 	}
 	for path, name := range n.Overrides {
 		if name == "" {

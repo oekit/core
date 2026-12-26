@@ -79,6 +79,32 @@ func TestEnvPrefix_InvalidPrefixFailsClosed(t *testing.T) {
 	}
 }
 
+// TestEnvPrefix_DigitPrefixFailsClosedWithPrefixDiagnostic 回归 core#376：
+// 前缀两套判据必须一致——数字开头的 "1PB_" 派生出的 "1PB_PORT" 不是合法变量名，
+// 必须在 checkEnvNaming 的前缀分支 fail-closed（错误定位到前缀），而不是让
+// ValidateTags 逐个字段报「env name 1PB_PORT is not a valid variable name」。
+func TestEnvPrefix_DigitPrefixFailsClosedWithPrefixDiagnostic(t *testing.T) {
+	var cfg struct {
+		Port int `yaml:"port" env:"PORT"`
+	}
+	err := ValidateTags(&cfg, WithEnvNaming(EnvNaming{Prefix: "1PB_"}))
+	if err == nil {
+		t.Fatal("digit-prefixed env prefix must fail closed in ValidateTags")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "env prefix") || !strings.Contains(msg, "1PB_") || !strings.Contains(msg, "invalid characters") {
+		t.Errorf("错误必须在前缀分支定位到前缀 %q（invalid characters），实际: %v", "1PB_", err)
+	}
+	if strings.Contains(msg, "field \"Port\"") {
+		t.Errorf("不应再逐字段报错（错误指向字段而非前缀）: %v", err)
+	}
+
+	// 对照：合法前缀（字母/下划线开头）继续通过。
+	if err := ValidateTags(&cfg, WithEnvNaming(EnvNaming{Prefix: "PB_"})); err != nil {
+		t.Errorf("valid prefix PB_ must pass: %v", err)
+	}
+}
+
 // ---- env 命名策略：逐字段覆盖 ----
 
 func TestEnvOverrides_OverridesEnvName(t *testing.T) {

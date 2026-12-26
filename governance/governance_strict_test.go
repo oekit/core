@@ -56,6 +56,22 @@ func TestParse_RejectsNegativeMinRequests(t *testing.T) {
 	}
 }
 
+// TestParse_RejectsTopLevelNull 回归 core#374：JSON 字面量 null 解码进结构体
+// 不报错，曾静默返回空配置（version 被补成 1、Validate 全绿）——治理模板被
+// 整体清空（限流/熔断/超时全失效）。null 及其他顶层非 object 与空串/垃圾同
+// 口径：按 ErrInvalidConfig 拒载。
+func TestParse_RejectsTopLevelNull(t *testing.T) {
+	for _, data := range []string{"null", " null ", "null\n", "[]", `"x"`, "123", "true"} {
+		cfg, err := Parse([]byte(data))
+		if err == nil {
+			t.Fatalf("Parse(%q) 必须拒载，却得到 cfg=%+v, err=nil", data, cfg)
+		}
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("Parse(%q) err = %v, want ErrInvalidConfig", data, err)
+		}
+	}
+}
+
 // TestParse_SchemaVersion schema version 缺省为 1；显式 1 合法；未知版本
 // （更高版本可能是新字段语义、负数是拼写事故）一律拒载——不静默按 v1
 // 解释未知语义。

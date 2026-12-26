@@ -30,7 +30,12 @@ var envPattern = regexp.MustCompile(`\$\{([^}:]+)(?::([^}]*))?\}`)
 //   - 前导 `!`（tag）/ `>`、`|`（块标量指示符）/ `&`、`*`（锚点、别名）/
 //     `#`（注释）/ 空白（缩进与标量结构）：值被重释或丢弃；
 //   - 换行/回车（双引号标量折叠为空格）、` #`（后半截被当注释截断）、反斜杠
-//     （core#83：双引号标量里 `\n`/`\t`/`\\` 被重新解释）。
+//     （core#83：双引号标量里 `\n`/`\t`/`\\` 被重新解释）；
+//   - 前导引号 `"` / `'`（成对闭合时 YAML 剥引号，`”` 变空串）与前导
+//     `[` / `{`（流集合指示符，字符串被重释成列表/映射）（core#372）。
+//
+// 落在 YAML 注释里的占位符（整行注释或行尾注释）不参与解码，直接跳过替换、
+// 保留原文且不触发拒载（core#373）；注释判定见 yamlCommentSpans。
 //
 // 局限：这是**文本级保守拦截**，引号里的合法字面量（如 `token: "null"`）也
 // 会被一并拒掉——解码前拿不到上下文，误伤是 fail-closed 的代价。后续方向是
@@ -39,34 +44,157 @@ var envPattern = regexp.MustCompile(`\$\{([^}:]+)(?::([^}]*))?\}`)
 // 值现在请经 ApplyEnvOverlay（结构体级注入，无文本上下文问题）传入（core#59）。
 func expandEnv(data []byte) ([]byte, error) {
 	var expandErr error
-	out := envPattern.ReplaceAllFunc(data, func(match []byte) []byte {
-		groups := envPattern.FindSubmatch(match)
-		key := string(groups[1])
+	comments := yamlCommentSpans(data)
+	ci := 0
+	matches := envPattern.FindAllSubmatchIndex(data, -1)
+	out := make([]byte, 0, len(data))
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		for ci < len(comments) && comments[ci].end <= start {
+			ci++
+		}
+		if ci < len(comments) && start >= comments[ci].start && start < comments[ci].end {
+			// 注释不参与解码：占位符保留原文，既不替换也不触发拒载（core#373）。
+			continue
+		}
+		out = append(out, data[last:start]...)
+		last = end
+		key := string(data[m[2]:m[3]])
 		if val, ok := os.LookupEnv(key); ok {
 			if snippet, reason := yamlCorruptingValue(val); snippet != "" {
 				if expandErr == nil {
 					expandErr = pkgerrors.Newf("expand ${%s}: env value contains %s — %s; refusing to load a silently corrupted config value, inject it via ApplyEnvOverlay instead", key, snippet, reason)
 				}
-				return match // 报错即中止加载，占位符保留与否不影响结果
+				out = append(out, data[start:end]...) // 报错即中止加载，占位符保留与否不影响结果
+				continue
 			}
-			return []byte(val)
+			out = append(out, val...)
+			continue
 		}
-		// groups[2] is nil when ":default" part is absent → preserve placeholder
-		if groups[2] == nil {
-			return match
+		// groups[2] (m[4]) is -1 when ":default" part is absent → preserve placeholder
+		if m[4] < 0 {
+			out = append(out, data[start:end]...)
+			continue
 		}
-		return groups[2]
-	})
+		out = append(out, data[m[4]:m[5]]...)
+	}
+	out = append(out, data[last:]...)
 	if expandErr != nil {
 		return out, &envExpandErr{err: expandErr}
 	}
 	return out, nil
 }
 
+// yamlCommentSpan 记录一段 YAML 注释在原文中的字节区间 [start, end)（含
+// 起始 '#'，不含行尾换行）。
+type yamlCommentSpan struct {
+	start int
+	end   int
+}
+
+// yamlCommentSpans 逐行扫描 YAML 文本，返回所有注释区间。
+//
+// 注释判定按 YAML 词法：'#' 在行首或前面是空白、且不处于单/双引号标量内时
+// 开始注释（'a#b' 里的 '#' 不是注释）。块标量（'|' / '>'）内容行里的 '#' 是
+// 正文不是注释——按 header 行缩进跟踪块标量范围，避免把正文里的占位符误当
+// 注释跳过而不展开。
+func yamlCommentSpans(data []byte) []yamlCommentSpan {
+	var spans []yamlCommentSpan
+	blockIndent := -1 // 当前块标量 header 行的缩进；-1 表示不在块标量内
+	pos := 0
+	for pos < len(data) {
+		lineStart := pos
+		lineEnd := pos
+		for lineEnd < len(data) && data[lineEnd] != '\n' {
+			lineEnd++
+		}
+		pos = lineEnd
+		if pos < len(data) {
+			pos++ // 跳过 '\n'
+		}
+		content := data[lineStart:lineEnd]
+		if len(content) > 0 && content[len(content)-1] == '\r' {
+			content = content[:len(content)-1]
+		}
+		indent := 0
+		for indent < len(content) && content[indent] == ' ' {
+			indent++
+		}
+		if blockIndent >= 0 {
+			if indent == len(content) || indent > blockIndent {
+				continue // 块标量内容行（空行或缩进更深）：'#' 是正文
+			}
+			blockIndent = -1
+		}
+		comment := -1
+		inSingle, inDouble := false, false
+		for i := 0; i < len(content); i++ {
+			c := content[i]
+			switch {
+			case inSingle:
+				if c == '\'' {
+					if i+1 < len(content) && content[i+1] == '\'' {
+						i++ // '' 转义
+					} else {
+						inSingle = false
+					}
+				}
+			case inDouble:
+				switch c {
+				case '\\':
+					i++ // 跳过转义字符
+				case '"':
+					inDouble = false
+				}
+			case c == '\'':
+				inSingle = true
+			case c == '"':
+				inDouble = true
+			case c == '#' && (i == 0 || content[i-1] == ' ' || content[i-1] == '\t'):
+				comment = i
+				i = len(content) // 注释到行尾，停止扫描
+			}
+		}
+		if comment >= 0 {
+			spans = append(spans, yamlCommentSpan{start: lineStart + comment, end: lineEnd})
+		}
+		code := content
+		if comment >= 0 {
+			code = content[:comment]
+		}
+		if isBlockScalarHeader(code) {
+			blockIndent = indent
+		}
+	}
+	return spans
+}
+
+// isBlockScalarHeader 报告一行（已去掉注释）是否是块标量 header：值位置以
+// '|' / '>' 开头，可带 chomping/缩进指示符（如 |-, |+, |2, >2-）。指示符前
+// 必须是空白，避免把 'a|' 这类普通标量误判为 header。
+func isBlockScalarHeader(code []byte) bool {
+	s := strings.TrimRight(string(code), " \t")
+	i := len(s)
+	for i > 0 {
+		c := s[i-1]
+		if c == '+' || c == '-' || (c >= '0' && c <= '9') {
+			i--
+			continue
+		}
+		break
+	}
+	if i == 0 || (s[i-1] != '|' && s[i-1] != '>') {
+		return false
+	}
+	return i >= 2 && (s[i-2] == ' ' || s[i-2] == '\t')
+}
+
 // yamlCorruptingValue 找出替换值里会被 YAML 静默重释的值形态：
 // 返回 (特征描述, 后果说明)；干净值返回 ("", "")。判定集与 expandEnv 的
 // 拦截清单一致——只拦「解析成功但值已损坏」的静默失败面（core#59；F3 补齐
-// 空值/null 与前导 tag/块标量/空白面；反斜杠转义是 core#83 补的残留面）。
+// 空值/null 与前导 tag/块标量/空白面；反斜杠转义是 core#83 补的残留面；
+// 前导引号与前导流集合指示符是 core#372 补的残留面）。
 func yamlCorruptingValue(val string) (snippet, reason string) {
 	if val == "" {
 		// F3：`PORT=` + `port: ${PORT}` → `port:` 解成 null；int 0 / bool false
@@ -88,6 +216,17 @@ func yamlCorruptingValue(val string) (snippet, reason string) {
 	}
 	if strings.HasPrefix(val, "#") {
 		return "a leading '#'", "YAML parses the entire value as a comment leaving the field empty"
+	}
+	if val[0] == '"' || val[0] == '\'' {
+		// core#372：token: ${T} + T="\"abc\"" → token: "abc"，YAML 剥掉引号，
+		// 字段拿到 abc 而不是字面量（引号是用户值的一部分）；T="''" → token: ''
+		// 直接变空串（数据丢失）。解析成功、值被改写、零报错 ⇒ fail-closed。
+		return "a leading quote", "YAML parses it as a quoted scalar and strips the quotes (or turns an empty quote pair into an empty string), silently rewriting the literal value"
+	}
+	if val[0] == '[' || val[0] == '{' {
+		// core#372：前导 [ / { 是流集合指示符：items: ${T} + T='["a","b"]'
+		// 展开成流序列，any/[]any 字段被静默重释成列表而非字符串。
+		return "a leading flow collection indicator", "YAML parses it as a flow sequence or mapping instead of a plain scalar, silently re-typing the value"
 	}
 	if strings.HasPrefix(val, "!") {
 		// F3：`token: ${T}` + T="!foo" → YAML tag；标量被重释（文档缺失时

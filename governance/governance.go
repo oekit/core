@@ -145,6 +145,12 @@ func Parse(data []byte) (*Config, error) {
 	default:
 		return nil, fmt.Errorf("%w: unexpected trailing data after governance config: %w", ErrInvalidConfig, err)
 	}
+	// JSON 字面量 null 解码进结构体指针是 no-op（不报错、结构体保持零值），
+	// 与同类的「空值形态」（空串/截断/垃圾/[]）的 fail-closed 口径相悖：
+	// 模板渲染成 null 时治理策略会被整体清空而发布方零感知（core#374）。
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil, fmt.Errorf("%w: top-level JSON null is not a governance config", ErrInvalidConfig)
+	}
 	if cfg.Version == 0 {
 		cfg.Version = configSchemaVersion
 	}

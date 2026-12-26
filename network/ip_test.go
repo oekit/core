@@ -248,6 +248,85 @@ func TestGetLocalIPPODIPRejectsLoopbackAndUnspecified(t *testing.T) {
 	}
 }
 
+// TestDialableIPv4 钉住 core#375 的单源判据：链路本地（169.254/16）与组播
+// （224/4）和回环/未指定一样不是可拨号单播地址，不能作为本机注册地址。
+func TestDialableIPv4(t *testing.T) {
+	cases := []struct {
+		name string
+		ip   string
+		want bool
+	}{
+		{"private unicast", "10.1.2.3", true},
+		{"public unicast", "8.8.8.8", true},
+		{"loopback", "127.0.0.1", false},
+		{"unspecified", "0.0.0.0", false},
+		{"link local unicast", "169.254.10.10", false},
+		{"v4-mapped link local", "::ffff:169.254.10.10", false},
+		{"multicast", "224.0.0.5", false},
+		{"administratively scoped multicast", "239.255.255.250", false},
+		{"ipv6", "fd00::1", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := dialableIPv4(net.ParseIP(tc.ip)); got != tc.want {
+				t.Errorf("dialableIPv4(%s) = %v, want %v", tc.ip, got, tc.want)
+			}
+		})
+	}
+	if dialableIPv4(nil) {
+		t.Error("dialableIPv4(nil) = true, want false")
+	}
+}
+
+// TestGetLocalIPPODIPRejectsLinkLocalAndMulticast 回归 core#375：链路本地
+// （169.254/16，只在单链路有效）与 IPv4 组播（224/4，不是单播）同样不可被
+// 其他节点拨号，POD_IP 分支必须与回环/未指定同路——WARN 后回退网卡探测，
+// 绝不原样返回（GetPodIP 委托入口同理 fail-closed）。
+func TestGetLocalIPPODIPRejectsLinkLocalAndMulticast(t *testing.T) {
+	bads := []string{
+		"169.254.10.10", "169.254.99.99",
+		"224.0.0.5", "239.255.255.250",
+		"::ffff:169.254.10.10", "::ffff:224.0.0.5",
+	}
+	for _, bad := range bads {
+		t.Run(bad, func(t *testing.T) {
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+			defer slog.SetDefault(prev)
+
+			t.Setenv("POD_IP", bad)
+			ip, err := GetLocalIP()
+			if err == nil && ip == bad {
+				t.Fatalf("GetLocalIP() 原样返回了不可拨号 POD_IP %q（err=nil）", ip)
+			}
+			if err == nil {
+				p := net.ParseIP(ip)
+				if p == nil || !dialableIPv4(p) {
+					t.Errorf("GetLocalIP() 回退结果 %q 不是可拨号 IPv4", ip)
+				}
+			} else if !errors.Is(err, errNoLocalIP) {
+				t.Errorf("GetLocalIP() 错误应是网卡探测失败哨兵 errNoLocalIP，得到 %v", err)
+			}
+			out := buf.String()
+			if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "network.podip") {
+				t.Fatalf("链路本地/组播 POD_IP 必须打 WARN 后回退，实际日志：\n%s", out)
+			}
+			gotIP, gerr := GetPodIP()
+			if gotIP == bad {
+				t.Errorf("GetPodIP() 返回了不可拨号 POD_IP %q", gotIP)
+			}
+			if gerr == nil {
+				if p := net.ParseIP(gotIP); p == nil || !dialableIPv4(p) {
+					t.Errorf("GetPodIP() 成功时返回 %q，不是可拨号 IPv4", gotIP)
+				}
+			} else if gotIP != "" {
+				t.Errorf("GetPodIP() 失败时 ip 应为空串，got %q", gotIP)
+			}
+		})
+	}
+}
+
 // TestIsPublicIPIPv4CompatibleLoopback 钉住 core#73 最硬的绕过路径：
 // ::127.0.0.1 是回环的 IPv4-compatible 写法，net.IP.To4() 对它返回 nil
 // （只认 ::ffff: 映射形式）、IsLoopback 抓不到，此前整个绕过判定被当公网放行。

@@ -367,7 +367,9 @@ func gateTimeoutErr(timeout time.Duration, addr string) error {
 //   - 建连成功后复核 Exited（#120/#131）：端口被他人占用时，探活连上的是
 //     对方的监听器，而本进程的 server 实际已启动失败，不得回调 OnReady。
 //   - 单次 dial 受 DialTimeout 约束，失败按 RetryInterval 重试，直到总超时；
-//     上报的超时错误保留最后一次 dial 错误（%w）。
+//     上报的超时错误保留最后一次**真实** dial 错误（%w）；一次真实 dial 错误
+//     都没拿到（首拨即被总 deadline 截断）时包装 context.DeadlineExceeded
+//     （core#371）——deadline 截断产生的 i/o timeout 不是 dial 根因。
 func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline time.Time, network, addr string, timeout time.Duration) error {
 	// 总预算以 context deadline 约束 DialContext：单次 DialTimeout 之外，
 	// 慢拨号（黑洞地址/丢包）也不能越过探活总超时（core#deep-1223）。
@@ -408,14 +410,17 @@ func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline ti
 		if ctx.Err() != nil {
 			return ErrProbeAborted
 		}
-		// 保留最后一次真实 dial 错误：总预算耗尽时 DialContext 会立即返回
-		// context.DeadlineExceeded，若此前已有 dial 失败，超时错误链（%w）
-		// 仍应指向真正的 dial 根因（与既有「上报最后一次 dial 错误」契约一致）。
-		if lastErr == nil || probeCtx.Err() == nil {
+		// 只记录**真实** dial 错误：总预算耗尽后 DialContext 会立即返回
+		// context.DeadlineExceeded，首拨也可能被 probeCtx 的 deadline 截断而
+		// 返回 i/o timeout——两者都是「被我们自己的 deadline 截断」的产物，
+		// 不是 dial 根因，不得充当 lastErr（core#371）。若此前已有真实 dial
+		// 失败，超时错误链（%w）仍指向真正的 dial 根因（与既有「上报最后
+		// 一次 dial 错误」契约一致）。
+		if probeCtx.Err() == nil {
 			lastErr = err
 		}
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("ready probe timeout after %s, addr=%s: %w", timeout, addr, lastErr)
+			return probeTimeoutErr(timeout, addr, lastErr, probeCtx)
 		}
 		// 重试等待同样受剩余预算约束：retry 很长（或剩余预算很短）时不得
 		// 在 deadline 之后继续睡（core#deep-1223）。
@@ -429,16 +434,32 @@ func (p *ReadyProbe) dialLoop(ctx context.Context, req ProbeRequest, deadline ti
 			if ctx.Err() != nil {
 				return ErrProbeAborted
 			}
-			return fmt.Errorf("ready probe timeout after %s, addr=%s: %w", timeout, addr, lastErr)
+			return probeTimeoutErr(timeout, addr, lastErr, probeCtx)
 		case <-timer.C:
 			if ctx.Err() != nil {
 				return ErrProbeAborted
 			}
 			if !time.Now().Before(deadline) {
-				return fmt.Errorf("ready probe timeout after %s, addr=%s: %w", timeout, addr, lastErr)
+				return probeTimeoutErr(timeout, addr, lastErr, probeCtx)
 			}
 		}
 	}
+}
+
+// probeTimeoutErr 构造探活总预算耗尽的错误。有真实 dial 错误时经 %w 保留
+// 最后一次根因（既有契约）；一次真实 dial 错误都没拿到时（首拨即被 probeCtx
+// 的 deadline 截断，dial 返回的是 deadline 造成的 i/o timeout 而非真实连接
+// 失败）退回包装 context.DeadlineExceeded——不把「被我们自己的 deadline 截断」
+// 的 dial 错误伪装成 dial 根因（core#371）。
+func probeTimeoutErr(timeout time.Duration, addr string, lastErr error, probeCtx context.Context) error {
+	cause := lastErr
+	if cause == nil {
+		cause = probeCtx.Err()
+	}
+	if cause == nil {
+		cause = context.DeadlineExceeded
+	}
+	return fmt.Errorf("ready probe timeout after %s, addr=%s: %w", timeout, addr, cause)
 }
 
 // callOnReady 执行就绪回调并把 panic 转为 error 返回（#152）。panic 值收编

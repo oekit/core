@@ -111,7 +111,22 @@ func HostName() string {
 	return host
 }
 
-// ServerIPString 返回所有服务器 IP 的逗号分隔字符串。
+// dialableIPv4 报告 ip 是否是可用作本机注册地址的 IPv4：必须可拨号——非回环、
+// 非未指定、非链路本地（169.254/16 只在单链路有效，跨节点不可拨号）、非组播
+// （224/4 不是单播）。GetLocalIP 的 POD_IP 分支、网卡回退分支与 ServerIPString
+// 共用同一判据（core#87/#120/#375）：同一个地址不会在 POD_IP 分支被拒、
+// 却从网卡回退或 ServerIPString 原样漏出。v4-mapped 写法（::ffff:x.x.x.x）
+// 由 net.IP 标准方法同判。
+func dialableIPv4(ip net.IP) bool {
+	return ip.To4() != nil &&
+		!ip.IsLoopback() &&
+		!ip.IsUnspecified() &&
+		!ip.IsLinkLocalUnicast() &&
+		!ip.IsMulticast()
+}
+
+// ServerIPString 返回所有服务器 IP 的逗号分隔字符串（仅可拨号 IPv4：排除
+// 回环、未指定、链路本地与组播，判据单源 dialableIPv4，core#375）。
 func ServerIPString() string {
 	ips, err := collectInterfaceIPs()
 	if err != nil {
@@ -119,7 +134,7 @@ func ServerIPString() string {
 	}
 	var out []string
 	for _, ip := range ips {
-		if !ip.IsLoopback() && IsIPv4(ip) {
+		if dialableIPv4(ip) {
 			out = append(out, ip.String())
 		}
 	}
@@ -189,22 +204,24 @@ var errNoLocalIP = errors.New("network: no suitable local IP found")
 // 应委托至此，避免逻辑重复——名单曾写 uidgen、nacos，是 ekit 单体时代
 // 残留，两处全目录零引用（core#223）。
 //
-// POD_IP 经 net.ParseIP 校验，必须是 IPv4 且**非回环、非未指定**（本函数契约是
-// 「非回环 IPv4」，core#87 只挡了「形状非法」，core#120 补上「语义非法」）：
-// 注入串写错（not-an-ip、带端口的 1.2.3.4:8080、IPv6）与语义非法（127.0.0.1
-// 等回环、0.0.0.0 未指定——以它们注册的实例不可被其他节点拨号，同文件
-// GetPodIP 失败返回 error）都不再原样返回（core#87 此前 err=nil
-// 且错误地址直达注册面，与同文件其余路径的 fail-closed 口径相反）——非法值打
-// WARN 后忽略，回退网卡探测；判据用 net.IP 标准方法，v4-mapped 写法
-// （::ffff:127.0.0.1）同判。
+// POD_IP 经 net.ParseIP 校验，必须是 IPv4 且**可拨号**（非回环、非未指定、
+// 非链路本地、非组播——本函数契约是「非回环 IPv4」，core#87 只挡了「形状
+// 非法」，core#120 补上「回环/未指定」，core#375 补齐「链路本地 169.254/16
+// 与组播 224/4」）：注入串写错（not-an-ip、带端口的 1.2.3.4:8080、IPv6）与
+// 语义非法（127.0.0.1 等回环、0.0.0.0 未指定、169.254.x 链路本地、224.x 组播
+// ——以它们注册的实例不可被其他节点拨号，同文件 GetPodIP 失败返回 error）
+// 都不再原样返回（core#87 此前 err=nil 且错误地址直达注册面，与同文件其余
+// 路径的 fail-closed 口径相反）——非法值打 WARN 后忽略，回退网卡探测；
+// 判据单源 dialableIPv4，用 net.IP 标准方法，v4-mapped 写法
+// （::ffff:127.0.0.1）同判。网卡回退分支用同一判据（core#375）。
 func GetLocalIP() (string, error) {
 	if ip := os.Getenv("POD_IP"); ip != "" {
-		if p := net.ParseIP(ip); p != nil && p.To4() != nil &&
-			!p.IsLoopback() && !p.IsUnspecified() {
+		if p := net.ParseIP(ip); p != nil && dialableIPv4(p) {
 			return ip, nil
 		}
-		// 非法/非 IPv4/回环/未指定：不中断（拿不到 IP 的代价是注册不可达，
-		// 回退探测仍有救），但必须可观测——静默忽略等于把「注入错了」藏起来。
+		// 非法/非 IPv4/回环/未指定/链路本地/组播：不中断（拿不到 IP 的代价是
+		// 注册不可达，回退探测仍有救），但必须可观测——静默忽略等于把
+		// 「注入错了」藏起来。
 		slog.Warn("network: POD_IP 不是合法的非回环 IPv4，忽略并回退网卡探测",
 			"component", "network.podip", "pod_ip", ip)
 	}
@@ -213,7 +230,7 @@ func GetLocalIP() (string, error) {
 		return "", err
 	}
 	for _, ip := range ips {
-		if !ip.IsLoopback() && ip.To4() != nil {
+		if dialableIPv4(ip) {
 			return ip.String(), nil
 		}
 	}
