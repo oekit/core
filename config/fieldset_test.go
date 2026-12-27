@@ -281,6 +281,27 @@ func TestEnv_IgnoreDerivedOptOut(t *testing.T) {
 	}
 }
 
+func TestEnv_IgnoreDerivedFalseDoesNotExempt(t *testing.T) {
+	// ignorederived 的豁免承诺是 ignorederived:"true"；此前判定只看 tag 是否
+	// 存在（sf.Tag.Lookup），ignorederived:"false"（显式要求做命名一致性
+	// 检查）也被静默豁免——命名闸门 fail-open：自定义 env 名与派生名不一致
+	// 却零诊断（ValidateTags(WithEnvNamingLint) 与 LintEnvNaming 同源）。
+	cfg := struct {
+		Home string `yaml:"home" env:"MY_HOME" ignorederived:"false"`
+	}{}
+	err := ValidateTags(&cfg, WithEnvNamingLint())
+	if err == nil || !strings.Contains(err.Error(), "MY_HOME") {
+		t.Fatalf("ValidateTags(WithEnvNamingLint) err = %v, want mismatch error for MY_HOME（ignorederived:\"false\" 不是豁免）", err)
+	}
+	issues, lerr := LintEnvNaming(&cfg)
+	if lerr != nil {
+		t.Fatalf("LintEnvNaming: %v", lerr)
+	}
+	if len(issues) != 1 || !strings.Contains(issues[0], "MY_HOME") {
+		t.Errorf("LintEnvNaming issues = %v, want exactly MY_HOME mismatch", issues)
+	}
+}
+
 func TestLintEnvNaming_ListsMismatches(t *testing.T) {
 	cfg := struct {
 		Path  string `yaml:"path" env:"LOG_PATH"`
