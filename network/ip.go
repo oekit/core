@@ -217,7 +217,10 @@ var errNoLocalIP = errors.New("network: no suitable local IP found")
 func GetLocalIP() (string, error) {
 	if ip := os.Getenv("POD_IP"); ip != "" {
 		if p := net.ParseIP(ip); p != nil && dialableIPv4(p) {
-			return ip, nil
+			// 规范化输出（与网卡回退分支 / ServerIPString 同口径）：v4-mapped
+			// 写法（::ffff:a.b.c.d）被接受后必须收敛成点分十进制 IPv4，不能把
+			// 含冒号的原始注入串透给注册面（nns/client 原样落 registry.Instance.IP）。
+			return p.String(), nil
 		}
 		// 非法/非 IPv4/回环/未指定/链路本地/组播：不中断（拿不到 IP 的代价是
 		// 注册不可达，回退探测仍有救），但必须可观测——静默忽略等于把

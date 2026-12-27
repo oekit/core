@@ -175,6 +175,22 @@ func TestGetLocalIPPODIPValidation(t *testing.T) {
 	}
 }
 
+// TestGetLocalIPPODIPv4MappedCanonical 回归：POD_IP 写 v4-mapped 形态
+// （::ffff:10.1.2.3）时 GetLocalIP 的契约是「返回非回环 IPv4 地址」，必须与
+// 网卡回退分支 / ServerIPString 同口径输出规范点分十进制（net.IP.String()），
+// 不能把含冒号的 ::ffff:10.1.2.3 原样透出——nns/client 注册路径把 GetPodIP
+// 返回值原样写进 registry.Instance.IP，下游 host:port 拼接/字符串比对不认它。
+func TestGetLocalIPPODIPv4MappedCanonical(t *testing.T) {
+	t.Setenv("POD_IP", "::ffff:10.1.2.3")
+	ip, err := GetLocalIP()
+	if err != nil {
+		t.Fatalf("GetLocalIP() 对可拨号 v4-mapped POD_IP 返回 err = %v，应接受并规范化", err)
+	}
+	if ip != "10.1.2.3" {
+		t.Fatalf("GetLocalIP() = %q, want \"10.1.2.3\"（规范 IPv4 点分十进制，不得原样透出 v4-mapped 写法）", ip)
+	}
+}
+
 // TestGetLocalIPPODIPRejectsLoopbackAndUnspecified 回归（core#120）：POD_IP 的
 // 校验不能只判「是 IPv4」——127.0.0.1 / 0.0.0.0 形状合法但语义非法（回环地址
 // 不可被其他节点拨号，GetPodIP 失败返回 error、注册侧 fail-closed
