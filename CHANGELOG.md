@@ -1,3 +1,9 @@
+## [v0.25.3] — 2026-12-27
+
+- config: ValidateTags 浮点 range 校验显式拒绝 NaN（direct/env/yaml 三路径）（#385）
+
+关联问题单：core#385。
+
 ## [v0.25.2] — 2026-12-26
 
 - 修复探活超时错误链竞态：deadline 截断产生的 i/o timeout 不再覆盖真实 dial 根因（主干 CI 实跑红修复）
