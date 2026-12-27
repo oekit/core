@@ -174,20 +174,61 @@ func yamlCommentSpans(data []byte) []yamlCommentSpan {
 // '|' / '>' 开头，可带 chomping/缩进指示符（如 |-, |+, |2, >2-）。指示符前
 // 必须是空白，避免把 'a|' 这类普通标量误判为 header。
 func isBlockScalarHeader(code []byte) bool {
-	s := strings.TrimRight(string(code), " \t")
-	i := len(s)
-	for i > 0 {
-		c := s[i-1]
-		if c == '+' || c == '-' || (c >= '0' && c <= '9') {
-			i--
-			continue
-		}
-		break
-	}
-	if i == 0 || (s[i-1] != '|' && s[i-1] != '>') {
+	v := strings.TrimSpace(string(code))
+	if v == "" {
 		return false
 	}
-	return i >= 2 && (s[i-2] == ' ' || s[i-2] == '\t')
+	// 定位值位置：序列项前缀（可嵌套，如 - - |）与显式文档起始。
+	for {
+		switch {
+		case strings.HasPrefix(v, "- "), strings.HasPrefix(v, "-\t"):
+			v = strings.TrimLeft(v[2:], " \t")
+		case strings.HasPrefix(v, "--- "), strings.HasPrefix(v, "---\t"):
+			v = strings.TrimLeft(v[4:], " \t")
+		default:
+			goto prefixDone
+		}
+	}
+prefixDone:
+	// 映射分隔符 ": "（值位置紧随其后）。
+	if idx := lastMappingColon(v); idx >= 0 {
+		v = strings.TrimLeft(v[idx+1:], " \t")
+	}
+	// 跳过可选锚点/标签节点属性（块标量可跟在 &anchor / !tag 之后）。
+	for len(v) > 0 && (v[0] == '&' || v[0] == '!') {
+		j := 1
+		for j < len(v) && v[j] != ' ' && v[j] != '\t' {
+			j++
+		}
+		v = strings.TrimLeft(v[j:], " \t")
+	}
+	// 值位置必须以指示符开头：普通标量值以 " |" / " >" 结尾（如
+	// `message: hello |`）不是 header——误判会把随后的缩进注释当块标量正文，
+	// core#373 的注释内占位符豁免随之失效（注释里的占位符照常展开/拒载）。
+	if v == "" || (v[0] != '|' && v[0] != '>') {
+		return false
+	}
+	// 指示符之后只允许 chomping（+/-）与缩进指示符（1-9），不得有其它内容
+	// （如 `text: "a: |"` 这类引号内字面量）。
+	for i := 1; i < len(v); i++ {
+		c := v[i]
+		if c == '+' || c == '-' || (c >= '1' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// lastMappingColon 返回映射分隔符 ": " 在行内的最后一个下标；-1 表示本行
+// 没有映射分隔符（值位置不在映射值处）。
+func lastMappingColon(s string) int {
+	for i := len(s) - 2; i >= 0; i-- {
+		if s[i] == ':' && (s[i+1] == ' ' || s[i+1] == '\t') {
+			return i
+		}
+	}
+	return -1
 }
 
 // yamlCorruptingValue 找出替换值里会被 YAML 静默重释的值形态：
