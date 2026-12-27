@@ -466,7 +466,10 @@ func envNameMismatch(sf reflect.StructField, yamlPath string, addr bool, n EnvNa
 	if !ok || name == "" {
 		return "", "", false
 	}
-	if _, skip := sf.Tag.Lookup("ignorederived"); skip {
+	// 豁免必须是 tag 值 ignorederived:"true"（文档与错误提示的唯一承诺形态）：
+	// 只查 tag 是否存在会把 ignorederived:"false"（显式要求做命名一致性检查）
+	// 也静默豁免——闸门 fail-open，自定义 env 名与派生名不一致却零诊断。
+	if v, ok := sf.Tag.Lookup("ignorederived"); ok && v == "true" {
 		return "", "", false
 	}
 	// 覆盖表命中的字段：最终名由表决定，不参与派生名一致性检查。
