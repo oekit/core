@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
 	"os"
 	"reflect"
@@ -664,7 +665,11 @@ func validateFloatRangeField(fv reflect.Value, rng, path string) error {
 	}
 
 	val := fv.Float()
-	outOfRange := (low != nil && ((lowInc && val < *low) || (!lowInc && val <= *low))) ||
+	// core#385：NaN 与任何比较均为 false ⇒ 纯比较判定恒判「在区间内」，yaml
+	// `.nan` / env NaN 三条注入路径全部绕过 [0,1] 约束（fail-open）。NaN 显式
+	// 判越界；±Inf 已被比较判定覆盖（区间端点本身为 Inf 的写法也不放行 NaN）。
+	outOfRange := math.IsNaN(val) ||
+		(low != nil && ((lowInc && val < *low) || (!lowInc && val <= *low))) ||
 		(high != nil && ((highInc && val > *high) || (!highInc && val >= *high)))
 	if !outOfRange {
 		return nil
