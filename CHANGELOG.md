@@ -1,3 +1,9 @@
+## [v0.25.4] — 2026-12-28
+
+- fix(config): ignorederived 仅值 true 豁免；块标量头判定仅认值位置指示符；GetLocalIP 规范化 v4-mapped POD_IP（#391 #393 #395）
+
+关联问题单：core#391、core#393、core#395。
+
 ## [v0.25.3] — 2026-12-27
 
 - config: ValidateTags 浮点 range 校验显式拒绝 NaN（direct/env/yaml 三路径）（#385）
