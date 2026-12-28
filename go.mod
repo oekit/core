@@ -6,4 +6,4 @@ require gopkg.in/yaml.v3 v3.0.1
 
 require github.com/oekit/pkg v0.93.2
 
-require github.com/oekit/logx v0.19.3
+require github.com/oekit/logx v0.20.0
