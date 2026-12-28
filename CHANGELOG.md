@@ -1,3 +1,9 @@
+## [v0.25.5] — 2026-12-28
+
+- docs(config)：README LoadBootstrap 示例改双返回值（#400）
+
+关联问题单：core#400。
+
 ## [v0.25.4] — 2026-12-28
 
 - fix(config): ignorederived 仅值 true 豁免；块标量头判定仅认值位置指示符；GetLocalIP 规范化 v4-mapped POD_IP（#391 #393 #395）
