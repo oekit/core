@@ -51,7 +51,7 @@ err = config.LoadFile("/app/plugins.yaml", &cfg, config.WithStrict())
 err = config.Unmarshal([]byte(rawYAML), &cfg, config.WithStrict())
 
 // env 命名策略：统一前缀（PB_）+ 逐字段覆盖（历史 env 名与 yaml 键对不上时用）
-err = config.LoadBootstrap[MyConfig]("dev",
+_, err = config.LoadBootstrap[MyConfig]("dev",
     config.WithEnvPrefix("PB_"),
     config.WithEnvOverrides(map[string]string{
         "upload.local_import.enabled": "PB_LOCAL_IMPORT_ENABLED",
