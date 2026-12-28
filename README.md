@@ -8,7 +8,7 @@
 ## 安装
 
 ```bash
-go get github.com/oekit/core@v0.25.4
+go get github.com/oekit/core@v0.25.5
 ```
 
 ## 这个仓库做什么
