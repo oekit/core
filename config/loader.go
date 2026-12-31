@@ -96,12 +96,16 @@ type yamlCommentSpan struct {
 // yamlCommentSpans 逐行扫描 YAML 文本，返回所有注释区间。
 //
 // 注释判定按 YAML 词法：'#' 在行首或前面是空白、且不处于单/双引号标量内时
-// 开始注释（'a#b' 里的 '#' 不是注释）。块标量（'|' / '>'）内容行里的 '#' 是
+// 开始注释（'a#b' 里的 '#' 不是注释）。单/双引号状态**跨行保持**：引号标量
+// 可跨行折叠（"line1\nline2 # x"），续行上的 '#' 仍在引号内不是注释，状态在
+// 闭合引号处收口（core#409）——逐行重置会让续行的 ' #' 被误判为注释、其后
+// ${VAR} 静默不展开。块标量（'|' / '>'）内容行里的 '#' 是
 // 正文不是注释——按 header 行缩进跟踪块标量范围，避免把正文里的占位符误当
 // 注释跳过而不展开。
 func yamlCommentSpans(data []byte) []yamlCommentSpan {
 	var spans []yamlCommentSpan
-	blockIndent := -1 // 当前块标量 header 行的缩进；-1 表示不在块标量内
+	blockIndent := -1                  // 当前块标量 header 行的缩进；-1 表示不在块标量内
+	inSingle, inDouble := false, false // 引号标量状态跨行保持（core#409）
 	pos := 0
 	for pos < len(data) {
 		lineStart := pos
@@ -128,7 +132,6 @@ func yamlCommentSpans(data []byte) []yamlCommentSpan {
 			blockIndent = -1
 		}
 		comment := -1
-		inSingle, inDouble := false, false
 		for i := 0; i < len(content); i++ {
 			c := content[i]
 			switch {
