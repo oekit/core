@@ -1,3 +1,9 @@
+## [v0.25.6] — 2026-12-31
+
+- yamlCommentSpans 跨行保持引号状态，续行 # 后 ${VAR} 正常展开（#409）
+
+关联问题单：core#409。
+
 ## [v0.25.5] — 2026-12-28
 
 - docs(config)：README LoadBootstrap 示例改双返回值（#400）
