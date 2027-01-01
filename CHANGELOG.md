@@ -1,3 +1,7 @@
+## [transport/hertzbridge/v0.1.3] — 2027-01-01
+
+- 依赖地板对齐：core v0.25.5 → v0.25.6（同 train 跟版，无 API 变更）
+
 ## [v0.25.6] — 2026-12-31
 
 - yamlCommentSpans 跨行保持引号状态，续行 # 后 ${VAR} 正常展开（#409）
