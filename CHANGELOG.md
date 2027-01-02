@@ -1,3 +1,7 @@
+## [v0.26.0] — 2027-01-02
+
+- **BREAKING**：workflow 并回 core——github.com/oekit/workflow → github.com/oekit/core/workflow（API/行为逐字不变，仅 import 前缀变化；旧顶层模块冻结在 v0.14.4，不再发版）；core 新增第一方依赖 concurrency（core#425）
+
 ## [transport/hertzbridge/v0.1.4] — 2027-01-01
 
 - 父模块地板随 core v0.25.7 同 train 升版（v0.25.6 → v0.25.7）；无 API 变更
