@@ -33,6 +33,7 @@
 | `transport` | Stable | v0.7.0 | 协议无关传输上下文（Transporter/Header/MapHeader） |
 | `version` | Stable | v0.1.0 | ldflags 版本注入与 Metadata 查询 |
 | `internal/logkey` | Experimental | v0.15.1 | 仓内日志错误字段键名单源（Go internal 挡住外部引用） |
+| `workflow` | Experimental | v0.26.0 | 组合式流程编排（Pipe/Parallel/Async/Switch + Hook AOP），自 oekit/workflow 并回 |
 | `transport/hertzbridge`（嵌套模块） | Stable | v0.1.1 | hertz → transport.Header/Transporter 适配单源 |
 
 Stable 承诺覆盖：导出符号的存在性、签名、文档化的可观测语义。不覆盖：未导出
@@ -101,6 +102,10 @@ git tag --contains "$sha" --sort=v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$'
   http.Header 的修复）。⇒ Stable。
 - **version**：3 个仓 / 5 处 import（metrics 2、hertz 2、bootstrap 1）。自
   v0.1.0 起生产代码零变更（v0.15.1 仅测试断言去 hertz）。⇒ Stable。
+- **workflow**：自 `oekit/workflow` v0.14.4 原样迁入（core#425，2027-01-02），
+  API/行为逐字不变、仅 import 前缀变为 `github.com/oekit/core/workflow`；
+  旧顶层模块冻结在 v0.14.4。迁移后仍未视为定型判据面 ⇒ Experimental，
+  since 记首个落地版本 v0.26.0。
 - **internal/logkey**：Go 可见性规则挡住外部引用，实测外部消费方 0 个；登记
   只为清单覆盖全部生产包。⇒ Experimental。
 - **transport/hertzbridge**：2 个仓 / 2 处 import（hertz/transportx、

@@ -27,6 +27,7 @@ go get github.com/oekit/core@v0.25.7
 | `lifecycle` | 应用生命周期：`App` 契约（hertz/kitex 的 `RunServer` 面向它编程）+ `Manager` 优雅关停（closer/teardown/drain/信号） |
 | `network` | IP 工具：`GetPodIP`（K8s POD_IP 感知）、`IsPublicIP`——注册地址解析的公共依赖 |
 | `version` | 版本信息（ldflags 注入 `Metadata()`） |
+| `workflow` | 组合式流程编排——串行/并行/异步/条件分支 + Hook AOP（自 `oekit/workflow` 并回，旧 import 前缀 `github.com/oekit/workflow` 改 `github.com/oekit/core/workflow`） |
 
 ## 快速使用
 
